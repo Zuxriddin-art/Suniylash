@@ -17,4 +17,6 @@ ruff check . && ruff format --check .
 
 All settings come from environment variables. See [`.env.example`](.env.example) for the
 full list with placeholders. Copy it to `business-ai/.env` and fill in real values
-locally. `.env` is git-ignored: never commit keys or tokens. Tests need no keys.
+locally; `load_settings()` reads `.env` from the current directory (run from
+`business-ai/`), and real environment variables override it. `.env` is git-ignored:
+never commit keys or tokens. Tests need no keys.

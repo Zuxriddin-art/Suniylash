@@ -11,7 +11,8 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+# Pinned so a new release cannot change lint/format rules and break CI unannounced.
+dev = ["pytest==9.2.0", "ruff==0.17.6"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

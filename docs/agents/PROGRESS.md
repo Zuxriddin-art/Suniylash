@@ -13,6 +13,13 @@ Each run appends one entry at the top, newest first:
 
 ---
 
+## 2026-12-09 17:15 UTC — B1 Scaffold business-ai/
+- Did: `business-ai/` package (`suniylash_ai`), settings from env vars + optional `.env` with secrets and DB passwords hidden in logs, `.env.example`, 63 pytest tests, ruff, GitHub Actions CI (`business-ai CI`). QA review fixed: DB password leak in repr, `.env` actually read, pinned pytest/ruff, no duplicate CI runs.
+- PR: branch `claude/b1-scaffold-business-ai`, stacked on #1
+- Tests: passed locally — ruff check, ruff format --check, pytest 63 passed on Python 3.12.3 and 3.13.18. CI on GitHub not yet seen.
+- Blocked / needs founder: merge #1 first, then this PR. No keys needed yet.
+- Next: B2 (storage) and B3 (language detection), stacked on B1.
+
 ## 2026-12-09 — Setup
 - Did: created the agent team (`.claude/agents/`), `CLAUDE.md`, roadmap and architecture.
 - PR: setup PR
