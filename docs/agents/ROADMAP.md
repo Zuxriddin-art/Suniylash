@@ -1,8 +1,13 @@
 # Agent team roadmap
 
 The `product-lead` agent takes the **first task that is `todo` and whose
-dependencies are `done`**, marks it `in-progress (PR link)` in the same PR, and
-marks it `done` once the founder merges. Add new tasks at the end of the right
+dependencies are `done` or `in-review`**, marks it `in-review (PR link)` in the same
+PR, and marks it `done` once the founder merges.
+
+**Stacking:** if a dependency is still `in-review`, create the new branch from that
+dependency's PR branch (not from `main`), still open the PR against `main`, and start
+the PR body with `Stacked on #N: merge #N first.` The 3-open-PR limit still applies,
+so the team works at most 3 PRs ahead of the founder's merges. Add new tasks at the end of the right
 phase with the next free id. Keep tasks small enough for one run (one PR).
 
 Status: `todo` · `in-progress` · `in-review` · `done` · `blocked (reason)`
