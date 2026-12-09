@@ -17,7 +17,7 @@ Status: `todo` · `in-progress` · `in-review` · `done` · `blocked (reason)`
 | ID | Task | Owner | Depends | Status |
 |---|---|---|---|---|
 | B1 | Scaffold `business-ai/`: pyproject, config from env, `.env.example`, pytest, GitHub Actions CI running tests | qa-security | — | in-review (#2) |
-| B2 | Core `Message`/`Conversation` types and SQLAlchemy storage (tenants, conversations, messages, orders, audit log) with tests | ai-engineer | B1 | in-review (PR pending) |
+| B2 | Core `Message`/`Conversation` types and SQLAlchemy storage (tenants, conversations, messages, orders, audit log) with tests | ai-engineer | B1 | in-review (#3) |
 | B3 | Language detection: uz-Latin, uz-Cyrillic, ru, en, mixed; tests with 40+ sample phrases | ai-engineer | B1 | todo |
 | B4 | Claude agent loop with tool use, tenant system prompt, prompt caching, fake LLM client for tests | ai-engineer | B2 | todo |
 | B5 | Telegram channel (aiogram 3): webhook + polling modes, maps updates to `Message` | integrations-engineer | B2 | todo |
