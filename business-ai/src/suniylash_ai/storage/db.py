@@ -20,9 +20,10 @@ def _is_sqlite_memory(database: str | None) -> bool:
 def make_engine(url: str, *, echo: bool = False) -> Engine:
     """Create an engine for ``url``.
 
-    For SQLite, foreign keys are switched on for every connection, and an in-memory
-    database (``sqlite://``) uses a single shared connection so every session sees
-    the same data.
+    For SQLite, foreign keys are switched on for every connection. An in-memory
+    database (``sqlite://``) uses one shared connection (``StaticPool``) so every
+    session sees the same data; that mode is for tests only, since all threads then
+    share a single connection and the data is lost when the engine is disposed.
     """
     parsed = make_url(url)
     kwargs: dict[str, Any] = {"echo": echo}
@@ -53,8 +54,11 @@ def make_session_factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
-def from_settings(settings: Settings) -> sessionmaker[Session]:
-    """Engine + tables + session factory for ``settings.database_url``."""
+def from_settings(settings: Settings) -> tuple[Engine, sessionmaker[Session]]:
+    """Create the engine and tables for ``settings.database_url``.
+
+    Returns ``(engine, session_factory)``; call ``engine.dispose()`` on shutdown.
+    """
     engine = make_engine(settings.database_url)
     init_db(engine)
-    return make_session_factory(engine)
+    return engine, make_session_factory(engine)

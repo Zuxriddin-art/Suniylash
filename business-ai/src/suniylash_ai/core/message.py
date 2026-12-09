@@ -11,6 +11,12 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from suniylash_ai.core.validation import require_id
+
+# Upper bounds that match the storage column sizes.
+MAX_EXTERNAL_ID_LENGTH = 255
+MAX_LANGUAGE_LENGTH = 16
+
 
 class Channel(StrEnum):
     TELEGRAM = "telegram"
@@ -45,12 +51,6 @@ def _require_aware(name: str, value: object) -> None:
         raise ValueError(f"{name} must be timezone-aware")
 
 
-def _require_id(name: str, value: object) -> None:
-    # bool is a subclass of int; reject it so True is never taken as tenant 1.
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise TypeError(f"{name} must be an int")
-
-
 @dataclass(frozen=True)
 class Message:
     """One message in a conversation, from any channel and any role.
@@ -70,19 +70,28 @@ class Message:
     created_at: datetime = field(default_factory=utc_now)
 
     def __post_init__(self) -> None:
-        _require_id("tenant_id", self.tenant_id)
+        require_id("tenant_id", self.tenant_id)
         object.__setattr__(self, "channel", Channel(self.channel))
         object.__setattr__(self, "role", Role(self.role))
         if not isinstance(self.external_user_id, str) or not self.external_user_id.strip():
             raise ValueError("external_user_id must be a non-empty string")
+        if len(self.external_user_id) > MAX_EXTERNAL_ID_LENGTH:
+            raise ValueError(f"external_user_id must be at most {MAX_EXTERNAL_ID_LENGTH} chars")
         if not isinstance(self.text, str):
             raise TypeError("text must be a string")
         if self.language is not None and (
             not isinstance(self.language, str) or not self.language.strip()
         ):
             raise ValueError("language must be a non-empty string or None")
+        if self.language is not None and len(self.language) > MAX_LANGUAGE_LENGTH:
+            raise ValueError(f"language must be at most {MAX_LANGUAGE_LENGTH} chars")
         if self.external_message_id is not None and not isinstance(self.external_message_id, str):
             raise TypeError("external_message_id must be a string or None")
+        if (
+            self.external_message_id is not None
+            and len(self.external_message_id) > MAX_EXTERNAL_ID_LENGTH
+        ):
+            raise ValueError(f"external_message_id must be at most {MAX_EXTERNAL_ID_LENGTH} chars")
         if not isinstance(self.meta, dict):
             raise TypeError("meta must be a dict")
         # Copy so later changes to the caller's dict do not leak into this message.
@@ -103,8 +112,8 @@ class Conversation:
     updated_at: datetime
 
     def __post_init__(self) -> None:
-        _require_id("id", self.id)
-        _require_id("tenant_id", self.tenant_id)
+        require_id("id", self.id)
+        require_id("tenant_id", self.tenant_id)
         object.__setattr__(self, "channel", Channel(self.channel))
         object.__setattr__(self, "status", ConversationStatus(self.status))
         _require_aware("created_at", self.created_at)

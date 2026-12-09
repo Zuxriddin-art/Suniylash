@@ -425,10 +425,15 @@ def test_file_database_persists_across_reopen(tmp_path: Path) -> None:
 
 def test_from_settings(tmp_path: Path) -> None:
     settings = load_settings({"DATABASE_URL": f"sqlite:///{tmp_path / 'settings.db'}"})
-    factory = from_settings(settings)
-    repo = Repository(factory)
-    tenant = repo.create_tenant("demo-shop", "Demo Shop")
-    with factory() as session:
-        assert session.scalar(select(ConversationRow.id)) is None
-    assert repo.get_tenant_id("demo-shop") == tenant
-    factory.kw["bind"].dispose()
+    engine, factory = from_settings(settings)
+    try:
+        assert isinstance(engine, Engine)
+        assert factory.kw["bind"] is engine
+        repo = Repository(factory)
+        tenant = repo.create_tenant("demo-shop", "Demo Shop")
+        with factory() as session:
+            assert session.scalar(select(ConversationRow.id)) is None
+        assert repo.get_tenant_id("demo-shop") == tenant
+    finally:
+        engine.dispose()
+    assert (tmp_path / "settings.db").is_file()

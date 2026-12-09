@@ -119,3 +119,26 @@ def test_conversation_validation() -> None:
     assert c.status is ConversationStatus.OPEN
     with pytest.raises(ValueError):
         Conversation(1, 2, "web", "web-77", "open", now.replace(tzinfo=None), now)
+
+
+def test_language_length_limit() -> None:
+    assert make(language="x" * 16).language == "x" * 16
+    with pytest.raises(ValueError, match="language"):
+        make(language="x" * 17)
+
+
+def test_external_id_length_limits() -> None:
+    assert make(external_user_id="u" * 255, external_message_id="m" * 255)
+    with pytest.raises(ValueError, match="external_user_id"):
+        make(external_user_id="u" * 256)
+    with pytest.raises(ValueError, match="external_message_id"):
+        make(external_message_id="m" * 256)
+
+
+@pytest.mark.parametrize("bad", [True, "1", 1.0])
+def test_require_id_rejects_non_int(bad: object) -> None:
+    from suniylash_ai.core.validation import require_id
+
+    assert require_id("tenant_id", 7) == 7
+    with pytest.raises(TypeError, match="tenant_id"):
+        require_id("tenant_id", bad)

@@ -12,6 +12,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -20,10 +21,22 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from suniylash_ai.core.message import ConversationStatus, utc_now
+from suniylash_ai.core.message import (
+    MAX_EXTERNAL_ID_LENGTH,
+    MAX_LANGUAGE_LENGTH,
+    ConversationStatus,
+    utc_now,
+)
+
+# Column sizes, shared with the repository's input checks.
+CURRENCY_LENGTH = 3
+MAX_CUSTOMER_NAME_LENGTH = 255
+MAX_CUSTOMER_PHONE_LENGTH = 64
+MAX_ORDER_NOTE_LENGTH = 2000
 
 
 class Base(DeclarativeBase):
@@ -55,7 +68,7 @@ class ConversationRow(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), nullable=False)
     channel: Mapped[str] = mapped_column(String(32), nullable=False)
-    external_user_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    external_user_id: Mapped[str] = mapped_column(String(MAX_EXTERNAL_ID_LENGTH), nullable=False)
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default=ConversationStatus.OPEN.value
     )
@@ -74,6 +87,17 @@ class MessageRow(Base):
     __table_args__ = (
         _conversation_fk(),
         Index("ix_messages_conversation_created", "conversation_id", "created_at"),
+        # A channel may deliver the same webhook twice; store each external id once per
+        # conversation. Messages without an external id are never deduplicated.
+        Index(
+            "uq_messages_external_id",
+            "tenant_id",
+            "conversation_id",
+            "external_message_id",
+            unique=True,
+            sqlite_where=text("external_message_id IS NOT NULL"),
+            postgresql_where=text("external_message_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -81,8 +105,10 @@ class MessageRow(Base):
     conversation_id: Mapped[int] = mapped_column(Integer, nullable=False)
     role: Mapped[str] = mapped_column(String(32), nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
-    language: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    external_message_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    language: Mapped[str | None] = mapped_column(String(MAX_LANGUAGE_LENGTH), nullable=True)
+    external_message_id: Mapped[str | None] = mapped_column(
+        String(MAX_EXTERNAL_ID_LENGTH), nullable=True
+    )
     meta: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = _utc_column()
 
@@ -100,11 +126,16 @@ class OrderRow(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="new")
     # List of {"sku", "name", "qty", "unit_price"}; prices in the smallest currency unit.
     items: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
-    total_amount: Mapped[int] = mapped_column(Integer, nullable=False)
-    currency: Mapped[str] = mapped_column(String(8), nullable=False, default="UZS")
-    customer_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    customer_phone: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # BigInteger: sums in UZS tiyin overflow a 32-bit Postgres integer quickly.
+    total_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(CURRENCY_LENGTH), nullable=False, default="UZS")
+    customer_name: Mapped[str | None] = mapped_column(
+        String(MAX_CUSTOMER_NAME_LENGTH), nullable=True
+    )
+    customer_phone: Mapped[str | None] = mapped_column(
+        String(MAX_CUSTOMER_PHONE_LENGTH), nullable=True
+    )
+    note: Mapped[str | None] = mapped_column(String(MAX_ORDER_NOTE_LENGTH), nullable=True)
     created_at: Mapped[datetime] = _utc_column()
 
 
