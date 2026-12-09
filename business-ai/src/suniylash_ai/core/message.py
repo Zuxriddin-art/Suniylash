@@ -81,9 +81,7 @@ class Message:
             not isinstance(self.language, str) or not self.language.strip()
         ):
             raise ValueError("language must be a non-empty string or None")
-        if self.external_message_id is not None and not isinstance(
-            self.external_message_id, str
-        ):
+        if self.external_message_id is not None and not isinstance(self.external_message_id, str):
             raise TypeError("external_message_id must be a string or None")
         if not isinstance(self.meta, dict):
             raise TypeError("meta must be a dict")

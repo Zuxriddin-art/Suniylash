@@ -89,7 +89,10 @@ class MessageRow(Base):
 
 class OrderRow(Base):
     __tablename__ = "orders"
-    __table_args__ = (_conversation_fk(), Index("ix_orders_tenant_created", "tenant_id", "created_at"))
+    __table_args__ = (
+        _conversation_fk(),
+        Index("ix_orders_tenant_created", "tenant_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), nullable=False)
@@ -107,7 +110,10 @@ class OrderRow(Base):
 
 class AuditRow(Base):
     __tablename__ = "audit_log"
-    __table_args__ = (_conversation_fk(), Index("ix_audit_tenant_created", "tenant_id", "created_at"))
+    __table_args__ = (
+        _conversation_fk(),
+        Index("ix_audit_tenant_created", "tenant_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), nullable=False)

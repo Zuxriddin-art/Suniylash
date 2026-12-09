@@ -402,7 +402,9 @@ class Repository:
             raise NotFound(f"tenant {tenant_id} not found")
 
     @staticmethod
-    def _load_conversation(session: Session, tenant_id: int, conversation_id: int) -> ConversationRow:
+    def _load_conversation(
+        session: Session, tenant_id: int, conversation_id: int
+    ) -> ConversationRow:
         row = session.scalar(
             select(ConversationRow).where(
                 ConversationRow.id == conversation_id,
