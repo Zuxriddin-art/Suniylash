@@ -5,6 +5,7 @@ and its unit tests. Never use them to tune the detector's rules (see README.md).
 """
 
 import json
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -14,6 +15,9 @@ DATA_FILE = Path(__file__).resolve().with_name("language_heldout.jsonl")
 MIN_CASES = 30
 MIN_ACCURACY = 0.85
 REQUIRED_CLASSES = frozenset({"uz_latn", "uz_cyrl", "ru", "en", "mixed"})
+# Missed texts are hidden by default so they never land in CI logs, where they could
+# leak into rule tuning. Set EVALS_SHOW_MISSES=1 locally to list them.
+SHOW_MISSES = os.environ.get("EVALS_SHOW_MISSES") == "1"
 
 
 def load_cases() -> list[tuple[str, str]]:
@@ -72,8 +76,12 @@ def test_detector_accuracy_on_heldout_set() -> None:
                 f" ({correct[label]}/{totals[label]})"
                 for label in sorted(totals)
             ),
-            f"misses as (expected, got, text): {len(misses)}",
-            *(f"  {miss!r}" for miss in misses),
+            f"misses: {len(misses)}",
+            *(
+                [f"  {miss!r}  # (expected, got, text)" for miss in misses]
+                if SHOW_MISSES
+                else ["  (texts hidden; set EVALS_SHOW_MISSES=1 to list them locally)"]
+            ),
         ]
     )
     assert overall >= MIN_ACCURACY, report

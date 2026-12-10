@@ -11,7 +11,11 @@ Requires Python 3.12+.
 ```bash
 cd business-ai && pip install -e ".[dev]" && pytest
 ruff check . && ruff format --check .
+pytest evals -rP   # held-out evals with an accuracy report (also run in CI)
 ```
+
+`evals/` holds held-out sets written apart from the code they measure. Never tune rules
+or prompts to them; see [`evals/README.md`](evals/README.md).
 
 ## Configuration
 
