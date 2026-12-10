@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from suniylash_ai.catalog.products import Product, sku_key
 from suniylash_ai.core.message import (
     Channel,
     Conversation,
@@ -35,6 +36,7 @@ from suniylash_ai.storage.models import (
     ConversationRow,
     MessageRow,
     OrderRow,
+    ProductRow,
     TenantRow,
 )
 
@@ -43,6 +45,8 @@ MAX_QTY = 10**6
 MAX_UNIT_PRICE = 10**15
 MAX_TOTAL_AMOUNT = 10**15
 _CURRENCY_RE = re.compile(r"[A-Z]{3}")
+# At most this many SKUs per get_products call (one SQL IN list).
+MAX_SKU_LOOKUP = 500
 
 
 class NotFound(LookupError):
@@ -87,6 +91,16 @@ class Order:
     customer_phone: str | None
     note: str | None
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class ImportReport:
+    """What :meth:`Repository.replace_catalog` changed (or would change, on a dry run)."""
+
+    added: int
+    updated: int
+    deactivated: int
+    unchanged: int = 0
 
 
 @dataclass(frozen=True)
@@ -157,6 +171,49 @@ def _to_message(row: MessageRow, conv: ConversationRow) -> Message:
         meta=dict(row.meta or {}),
         created_at=as_utc(row.created_at),
     )
+
+
+def _product_values(product: Product) -> dict[str, Any]:
+    """The columns of a products row that come from ``product``."""
+    return {
+        "sku": product.sku,
+        "name": product.name,
+        "aliases": list(product.aliases),
+        "category": product.category,
+        "price_tiyin": product.price_tiyin,
+        "currency": product.currency,
+        "stock": product.stock,
+        "unit": product.unit,
+        "active": product.active,
+    }
+
+
+def _to_product(row: ProductRow) -> Product:
+    return Product(
+        sku=row.sku,
+        name=row.name,
+        aliases=tuple(row.aliases or ()),
+        category=row.category,
+        price_tiyin=row.price_tiyin,
+        currency=row.currency,
+        stock=row.stock,
+        unit=row.unit,
+        active=row.active,
+    )
+
+
+def _catalog_items(products: Iterable[Product]) -> list[Product]:
+    if isinstance(products, str | bytes | Mapping):
+        raise TypeError("products must be a collection of Product objects")
+    items = list(products)
+    seen: set[str] = set()
+    for product in items:
+        if not isinstance(product, Product):
+            raise TypeError("products must be a collection of Product objects")
+        if product.key in seen:
+            raise ValueError(f"SKU {product.sku!r} appears more than once")
+        seen.add(product.key)
+    return items
 
 
 def _validate_items(items: Sequence[Mapping[str, Any]]) -> list[OrderItem]:
@@ -517,6 +574,95 @@ class Repository:
                 )
                 for row in rows
             ]
+
+    # --- catalog ---------------------------------------------------------------------
+
+    def replace_catalog(
+        self, tenant_id: int, products: Iterable[Product], *, dry_run: bool = False
+    ) -> ImportReport:
+        """Make ``products`` this tenant's catalog and report what changed.
+
+        Products are matched to stored rows by SKU, ignoring letter case: new SKUs are
+        added, changed rows updated (a returning SKU is made active again), and active
+        SKUs missing from ``products`` are deactivated. Rows are never deleted, because
+        past orders name their SKUs. Everything happens in one transaction; with
+        ``dry_run`` the report is worked out and nothing is saved. Raises ``ValueError``
+        if a SKU appears twice in ``products``.
+        """
+        require_id("tenant_id", tenant_id)
+        items = _catalog_items(products)
+        now = utc_now()
+        with self._session_factory() as session:
+            self._require_tenant(session, tenant_id)
+            rows = session.scalars(
+                select(ProductRow).where(ProductRow.tenant_id == tenant_id)
+            ).all()
+            by_key = {row.sku_key: row for row in rows}
+            added = updated = unchanged = deactivated = 0
+            for product in items:
+                values = _product_values(product)
+                row = by_key.get(product.key)
+                if row is None:
+                    session.add(
+                        ProductRow(
+                            tenant_id=tenant_id, sku_key=product.key, updated_at=now, **values
+                        )
+                    )
+                    added += 1
+                elif any(getattr(row, column) != value for column, value in values.items()):
+                    for column, value in values.items():
+                        setattr(row, column, value)
+                    row.updated_at = now
+                    updated += 1
+                else:
+                    unchanged += 1
+            kept = {product.key for product in items}
+            for row in rows:
+                if row.active and row.sku_key not in kept:
+                    row.active = False
+                    row.updated_at = now
+                    deactivated += 1
+            if dry_run:
+                session.rollback()
+            else:
+                session.commit()
+        return ImportReport(added, updated, deactivated, unchanged)
+
+    def list_products(self, tenant_id: int, active_only: bool = True) -> list[Product]:
+        """This tenant's products in the order they were first imported; only the
+        active ones unless ``active_only`` is False."""
+        require_id("tenant_id", tenant_id)
+        query = select(ProductRow).where(ProductRow.tenant_id == tenant_id)
+        if active_only:
+            query = query.where(ProductRow.active.is_(True))
+        with self._session_factory() as session:
+            rows = session.scalars(query.order_by(ProductRow.id)).all()
+            return [_to_product(row) for row in rows]
+
+    def get_products(self, tenant_id: int, skus: Iterable[str]) -> dict[str, Product]:
+        """This tenant's products with the given SKUs, active or not, keyed by each SKU
+        exactly as it was passed. SKUs match ignoring letter case; unknown SKUs and
+        other tenants' products are left out."""
+        require_id("tenant_id", tenant_id)
+        if isinstance(skus, str | bytes):
+            raise TypeError("skus must be a collection of SKUs, not one string")
+        wanted = list(skus)
+        if not all(isinstance(sku, str) for sku in wanted):
+            raise TypeError("each SKU must be a string")
+        if len(wanted) > MAX_SKU_LOOKUP:
+            raise ValueError(f"at most {MAX_SKU_LOOKUP} SKUs can be looked up at once")
+        keys = {sku: sku_key(sku) for sku in wanted}
+        if not keys:
+            return {}
+        with self._session_factory() as session:
+            rows = session.scalars(
+                select(ProductRow).where(
+                    ProductRow.tenant_id == tenant_id,
+                    ProductRow.sku_key.in_(set(keys.values())),
+                )
+            ).all()
+            found = {row.sku_key: _to_product(row) for row in rows}
+        return {sku: found[key] for sku, key in keys.items() if key in found}
 
     # --- audit log -------------------------------------------------------------------
 

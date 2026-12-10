@@ -11,6 +11,7 @@ import pytest
 from suniylash_ai.core.language import Language
 from suniylash_ai.core.prompts import (
     FALLBACK_KINDS,
+    PROMPT_VERSIONS,
     SYSTEM_PROMPT_VERSION,
     BusinessProfile,
     build_system_blocks,
@@ -36,7 +37,8 @@ def system_text(profile: BusinessProfile = PROFILE) -> str:
 
 
 def test_version() -> None:
-    assert SYSTEM_PROMPT_VERSION == "v2"
+    assert SYSTEM_PROMPT_VERSION == "v3"
+    assert PROMPT_VERSIONS == ("v1", "v2", "v3")
 
 
 def test_system_blocks_are_deterministic() -> None:
@@ -295,3 +297,96 @@ def test_hand_off_tool_name_matches_the_built_in_tool() -> None:
     from suniylash_ai.core.tools import HANDOFF_TOOL
 
     assert f"call the {HANDOFF_TOOL.name} tool" in system_text()
+
+
+# --- v3: rules for the shop tools ---------------------------------------------------------
+
+SHOP = ["search_catalog", "create_order", "handoff_to_human"]
+
+
+def rules_text(tools: list[str] | tuple[str, ...] = (), version: str = "v3") -> str:
+    return build_system_blocks(PROFILE, tools, version=version)[0]["text"]
+
+
+def test_v3_without_shop_tools_is_the_v2_text() -> None:
+    assert build_system_blocks(PROFILE) == build_system_blocks(PROFILE, version="v2")
+    assert build_system_blocks(PROFILE, ["handoff_to_human", "check_order"]) == (
+        build_system_blocks(PROFILE, version="v2")
+    )
+
+
+def test_v3_adds_product_and_order_rules_between_facts_and_hand_off() -> None:
+    text = rules_text(SHOP)
+    facts, products, orders, hand_off = (
+        text.index("Facts:"),
+        text.index("Products:"),
+        text.index("Orders:"),
+        text.index("Hand-off:"),
+    )
+    assert facts < products < orders < hand_off
+    assert "\n\nProducts: " in text and "\n\nOrders: " in text and "\n\nHand-off: " in text
+
+
+def test_v3_product_rules() -> None:
+    products = rules_text(["search_catalog"]).split("Products: ")[1].split("\n\n")[0]
+    assert "before you answer anything about products, prices, sizes or stock" in products
+    assert "call the search_catalog tool" in products
+    assert "even if the product came up earlier in the chat" in products
+    assert "exactly as it gives them" in products
+    assert "search once more with other words" in products
+    assert "never suggest a product from memory" in products
+    assert "Orders:" not in rules_text(["search_catalog"])
+
+
+def test_v3_order_rules() -> None:
+    orders = rules_text(SHOP).split("Orders: ")[1].split("\n\n")[0]
+    assert "the customer's name and phone number" in orders
+    assert "Use SKUs exactly as search_catalog gives them." in orders
+    assert "call create_order with confirmed set to false" in orders
+    assert "short summary with the total" in orders
+    assert "confirmed set to true only after the customer clearly says yes" in orders
+    assert "give them the order number" in orders
+    assert "Never work out prices or totals yourself" in orders
+    assert "Products:" not in rules_text(["create_order"])
+    assert "Use SKUs exactly as the knowledge section gives them." in rules_text(["create_order"])
+
+
+def test_v3_is_byte_identical_for_the_same_tenant_config() -> None:
+    first = build_system_blocks(PROFILE, SHOP)
+    same = build_system_blocks(
+        BusinessProfile(PROFILE.name, PROFILE.description, PROFILE.knowledge),
+        ("handoff_to_human", "create_order", "search_catalog", "create_order"),
+    )
+    assert json.dumps(first, ensure_ascii=False).encode() == (
+        json.dumps(same, ensure_ascii=False).encode()
+    )
+    assert build_system_blocks(PROFILE, iter(SHOP)) == first
+    variants = {rules_text(tools) for tools in ([], ["search_catalog"], ["create_order"], SHOP)}
+    assert len(variants) == 4
+
+
+def test_v3_has_no_dates_digits_or_ids() -> None:
+    text = "\n".join(b["text"] for b in build_system_blocks(BusinessProfile("Demo Shop"), SHOP))
+    assert not re.search(r"\d", text)
+
+
+def test_tool_names_in_the_prompt_match_the_tools() -> None:
+    from suniylash_ai.core.shop_tools import CREATE_ORDER, SEARCH_CATALOG
+
+    text = rules_text(SHOP)
+    assert f"call the {SEARCH_CATALOG} tool" in text
+    assert f"call {CREATE_ORDER} with confirmed set to false" in text
+
+
+def test_older_versions_stay_available() -> None:
+    assert "call the handoff_to_human tool" in rules_text(SHOP, version="v2")
+    assert "Products:" not in rules_text(SHOP, version="v2")  # v2 knows no shop tools
+    v1 = rules_text(SHOP, version="v1")
+    assert "handoff_to_human" not in v1 and "manager will reply" in v1
+
+
+def test_build_system_blocks_rejects_bad_arguments() -> None:
+    with pytest.raises(ValueError):
+        build_system_blocks(PROFILE, version="v9")
+    with pytest.raises(TypeError):
+        build_system_blocks(PROFILE, "search_catalog")

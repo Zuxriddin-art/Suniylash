@@ -511,8 +511,10 @@ def test_tenant_scope_methods_take_no_tenant_id() -> None:
     assert sorted(public) == [
         "conversation_id",
         "create_order",
+        "get_products",
         "list_orders",
         "log_audit",
+        "search_products",
         "set_conversation_status",
         "tenant_id",
     ]
@@ -626,3 +628,80 @@ def test_audit_caps_unknown_long_keys(ctx: ToolContext) -> None:
     registry = ToolRegistry([make_tool()])
     _, audit = execute(registry, "search_catalog", {"k" * 900: 1}, ctx, ["search_catalog"])
     assert all(len(key) <= 500 for key in audit["input"])
+
+
+# --- audit redaction hook -------------------------------------------------------------------
+
+
+def mask_secret(tool_input: dict[str, Any]) -> dict[str, Any]:
+    if "query" in tool_input:
+        tool_input["query"] = "***"
+    return tool_input
+
+
+def redacting_tool(handler: Any = None, redact: Any = mask_secret) -> Tool:
+    return Tool(
+        name="search_catalog",
+        description="Made-up tool search_catalog.",
+        input_schema=SEARCH_SCHEMA,
+        handler=handler or Spy(),
+        redact_audit=redact,
+    )
+
+
+def test_redaction_hook_shapes_the_audit_but_not_the_handler_input(ctx: ToolContext) -> None:
+    spy = Spy()
+    registry = ToolRegistry([redacting_tool(spy)])
+    _, audit = execute(registry, "search_catalog", {"query": "maxfiy"}, ctx, ["search_catalog"])
+    assert audit["input"] == {"query": "***"}
+    assert spy.calls[0][0] == {"query": "maxfiy"}  # the hook got a copy
+    assert "redaction_error" not in audit
+
+
+@pytest.mark.parametrize(
+    ("tool_input", "enabled", "status"),
+    [
+        ({"query": "maxfiy", "extra": 1}, ["search_catalog"], "invalid_input"),
+        ({"query": "maxfiy"}, [], "not_available"),  # registered, not enabled
+        ({"query": "maxfiy"}, ["create_order"], "not_available"),
+    ],
+)
+def test_redaction_hook_runs_on_every_audit_path(
+    ctx: ToolContext, tool_input: dict[str, Any], enabled: list[str], status: str
+) -> None:
+    registry = ToolRegistry([redacting_tool(), make_tool("create_order", schema=EMPTY_SCHEMA)])
+    for name in ("search_catalog", "SEARCH_CATALOG"):
+        _, audit = execute(registry, name, tool_input, ctx, enabled)
+        assert audit["status"] == status
+        assert audit["input"]["query"] == "***"
+        assert "maxfiy" not in json.dumps(audit)
+
+
+def test_unknown_tools_have_no_hook(ctx: ToolContext) -> None:
+    registry = ToolRegistry([redacting_tool()])
+    _, audit = execute(registry, "made_up_tool", {"query": "oddiy"}, ctx, ["search_catalog"])
+    assert audit["input"] == {"query": "oddiy"}
+
+
+@pytest.mark.parametrize(
+    ("redact", "error"),
+    [
+        (lambda tool_input: tool_input["missing"], "KeyError"),
+        (lambda tool_input: ["not", "a", "dict"], "TypeError"),
+    ],
+)
+def test_a_failing_hook_audits_no_input(ctx: ToolContext, redact: Any, error: str) -> None:
+    spy = Spy()
+    registry = ToolRegistry([redacting_tool(spy, redact)])
+    result, audit = execute(
+        registry, "search_catalog", {"query": "maxfiy"}, ctx, ["search_catalog"]
+    )
+    assert audit["input"] is None
+    assert audit["redaction_error"] == error
+    assert "maxfiy" not in json.dumps(audit)
+    assert (result.is_error, audit["status"], len(spy.calls)) == (False, "ok", 1)
+
+
+def test_redact_audit_must_be_callable() -> None:
+    with pytest.raises(TypeError):
+        ToolRegistry().register(redacting_tool(redact="mask"))

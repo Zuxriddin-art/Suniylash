@@ -1,7 +1,8 @@
 """Tool framework: definitions the model sees, input checks and safe execution.
 
-The business tools (search_catalog, create_order, ...) arrive in B6. One tool is built
-in: :data:`HANDOFF_TOOL` (``handoff_to_human``), which the assistant always enables.
+The shop tools (``search_catalog``, ``create_order``) are in
+:mod:`suniylash_ai.core.shop_tools`. One tool is built in: :data:`HANDOFF_TOOL`
+(``handoff_to_human``), which the assistant always enables.
 
 Safety rules, enforced by :meth:`ToolRegistry.execute`:
 
@@ -21,7 +22,10 @@ Safety rules, enforced by :meth:`ToolRegistry.execute`:
 
 ``execute`` returns audit details instead of writing them, so the caller stores them
 with ``Repository.log_audit`` together with the tenant and conversation ids. Strings in
-the audited input are cut to ``AUDIT_MAX_STRING`` characters.
+the audited input are cut to ``AUDIT_MAX_STRING`` characters. A tool may set
+``redact_audit`` to remove private data (a customer's phone number) from the input
+before it is audited; it runs on every audit path of a registered tool, also when the
+tenant has not enabled it or the input is invalid.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from suniylash_ai.catalog import DEFAULT_LIMIT, Product, search
 from suniylash_ai.core.message import ConversationStatus
 from suniylash_ai.core.validation import require_id
 
@@ -122,6 +127,16 @@ class TenantScope:
         """This tenant's latest orders, oldest first."""
         return self._repo.list_orders(self._tenant_id, limit)
 
+    def search_products(self, query: str, limit: int = DEFAULT_LIMIT) -> list[Product]:
+        """This tenant's active products that ``query`` is about, best match first, and
+        an empty list when none is relevant (see :func:`suniylash_ai.catalog.search`)."""
+        return search(self._repo.list_products(self._tenant_id, active_only=True), query, limit)
+
+    def get_products(self, skus: Iterable[str]) -> dict[str, Product]:
+        """This tenant's products with these SKUs (any letter case), active or not,
+        keyed by each SKU as passed. Unknown SKUs are left out."""
+        return self._repo.get_products(self._tenant_id, skus)
+
 
 @dataclass(frozen=True)
 class ToolContext:
@@ -171,6 +186,7 @@ class ToolResult:
 ToolHandler = Callable[
     [dict[str, Any], ToolContext], ToolResult | str | Awaitable[ToolResult | str]
 ]
+AuditRedactor = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -179,12 +195,17 @@ class Tool:
 
     ``handler(input, ctx)`` gets a copy of the checked input and returns a
     :class:`ToolResult` or a string; it may be a plain or an ``async`` function.
+
+    ``redact_audit(input)``, if set, gets a copy of the input exactly as the model sent
+    it (it may not match the schema) and returns what the audit log keeps, for example
+    with a phone number masked. If it raises, no input is audited at all.
     """
 
     name: str
     description: str
     input_schema: Mapping[str, Any]
     handler: ToolHandler
+    redact_audit: AuditRedactor | None = None
 
 
 # --- schema checks at registration ------------------------------------------------------
@@ -250,6 +271,8 @@ def _validate_tool(tool: Tool) -> dict[str, Any]:
         raise ValueError(f"tool {tool.name}: description must be a non-empty string")
     if not callable(tool.handler):
         raise TypeError(f"tool {tool.name}: handler must be callable")
+    if tool.redact_audit is not None and not callable(tool.redact_audit):
+        raise TypeError(f"tool {tool.name}: redact_audit must be callable or None")
     _validate_schema(tool.input_schema, f"{tool.name}.input_schema", top=True)
     try:
         return json.loads(json.dumps(tool.input_schema, sort_keys=True, allow_nan=False))
@@ -382,8 +405,8 @@ class ToolRegistry:
         names = sorted(_enabled_set(enabled) & self._tools.keys())
         return tuple(json.loads(self._definitions[name]) for name in names)
 
-    def _resolve(self, name: Any, enabled: frozenset[str]) -> str | None:
-        available = enabled & self._tools.keys()
+    def _resolve(self, name: Any, names: Iterable[str]) -> str | None:
+        available = frozenset(names)
         if not isinstance(name, str):
             return None
         if name in available:
@@ -391,6 +414,23 @@ class ToolRegistry:
         # Models sometimes change the letter case of a tool name; accept a unique match.
         matches = [tool for tool in available if tool.lower() == name.lower()]
         return matches[0] if len(matches) == 1 else None
+
+    def _audit_input(self, name: Any, tool_input: Any) -> tuple[Any, str | None]:
+        """The input as the audit log keeps it, and the error class name if redaction
+        failed. The registered tool's ``redact_audit`` runs even if it is not enabled."""
+        if not isinstance(tool_input, dict):
+            return None, None
+        resolved = self._resolve(name, self._tools)
+        redact = self._tools[resolved].redact_audit if resolved is not None else None
+        if redact is None:
+            return _cap_strings(tool_input), None
+        try:
+            redacted = redact(copy.deepcopy(tool_input))
+        except Exception as exc:  # never fall back to the unredacted input
+            return None, type(exc).__name__
+        if not isinstance(redacted, dict):
+            return None, "TypeError"
+        return _cap_strings(redacted), None
 
     async def execute(
         self, name: str, input: Any, ctx: ToolContext, enabled: Iterable[str]
@@ -405,12 +445,15 @@ class ToolRegistry:
         if not isinstance(ctx, ToolContext):
             raise TypeError("ctx must be a ToolContext")
         started = time.perf_counter()
-        resolved = self._resolve(name, _enabled_set(enabled))
+        resolved = self._resolve(name, _enabled_set(enabled) & self._tools.keys())
+        audit_input, redaction_error = self._audit_input(name, input)
         audit: dict[str, Any] = {
             "tool": resolved,
             "requested_name": _shown_name(name),
-            "input": _cap_strings(input) if isinstance(input, dict) else None,
+            "input": audit_input,
         }
+        if redaction_error is not None:
+            audit["redaction_error"] = redaction_error
 
         def finish(result: ToolResult, status: str, **extra: Any) -> tuple[ToolResult, dict]:
             audit.update(status=status, is_error=result.is_error, **extra)
@@ -492,6 +535,7 @@ HANDOFF_TOOL = Tool(
 __all__ = [
     "AUDIT_ACTOR",
     "AUDIT_MAX_STRING",
+    "AuditRedactor",
     "HANDOFF_REASONS",
     "HANDOFF_TOOL",
     "HANDOFF_TOOL_NAME",

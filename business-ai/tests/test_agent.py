@@ -213,7 +213,7 @@ def test_simple_answer_stores_rows_and_sends_the_right_request(world: World) -> 
         },
         "request_id": None,
         "rounds": 1,
-        "prompt_version": "v2",
+        "prompt_version": "v3",
         "outcome": "answered",
     }
 
@@ -221,7 +221,10 @@ def test_simple_answer_stores_rows_and_sends_the_right_request(world: World) -> 
     assert request.model == SETTINGS.default_model
     assert request.effort == "medium"
     assert request.max_tokens == CHAT_MAX_TOKENS == 4096
-    assert request.system == build_system_blocks(world.profile())
+    assert request.system == build_system_blocks(world.profile(), ENABLED)
+    # This tenant enables search_catalog, so the v3 rules tell the model to use it.
+    assert "call the search_catalog tool" in request.system[0]["text"]
+    assert "create_order" not in request.system[0]["text"]  # not enabled: not mentioned
     assert request.tools == world.registry.definitions(ENABLED)
     assert tool_names(request) == ENABLED
     assert request.messages == [

@@ -357,8 +357,10 @@ class Assistant:
     async def _run_model(self, state: _TurnState) -> None:
         """The tool loop: at most ``max_tool_rounds`` model calls."""
         assert state.profile is not None and state.now is not None
-        system = build_system_blocks(state.profile)
         tools = self._registry.definitions(state.enabled)
+        # The rules mention only tools the model is actually offered (enabled for the
+        # tenant and known to this build), so the prompt never names a missing tool.
+        system = build_system_blocks(state.profile, [tool["name"] for tool in tools])
         messages = render_history(self._window(state))
         ctx = ToolContext(state.tenant_id, state.conversation_id, state.scope, state.now)
         while state.rounds < self._max_tool_rounds:

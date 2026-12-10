@@ -23,7 +23,7 @@ Customer (Telegram / Instagram / WhatsApp / website widget)
  integrations/    amoCRM, Bitrix24, 1C, Google Sheets, Payme, Click (each with a fake)
         │
         ▼
- storage/         tenants, conversations, messages, orders, audit log (SQLAlchemy)
+ storage/         tenants, conversations, messages, products, orders, audit log (SQLAlchemy)
 
  admin/           FastAPI admin API + simple web panel: tenants, knowledge base,
                   conversations, handoffs, daily report settings
@@ -38,8 +38,9 @@ business-ai/
   .env.example
   src/suniylash_ai/
     config.py
+    catalog/{products,csv_import,matching,cli}.py   product type, CSV import, search
     channels/{base,telegram,instagram,web_widget}.py
-    core/{message,router,agent,prompts,tools,language,llm}.py
+    core/{message,router,agent,prompts,tools,shop_tools,language,llm}.py
     integrations/{base,amocrm,bitrix24,onec,google_sheets,payme,click}.py
     storage/{models,db,repo}.py
     admin/{api,panel}.py
@@ -58,4 +59,9 @@ business-ai/
 - **Fakes first**: every integration has an in-memory fake used by tests and by a
   `DEMO_MODE=1` run, so the whole flow works with no real accounts.
 - **Prompt caching** on the tenant system prompt and knowledge to keep cost low.
-- **Audit log**: every tool call and handoff is stored for the admin panel.
+- **Audit log**: every tool call and handoff is stored for the admin panel. A tool can
+  redact its input first; `create_order` masks the customer's phone number.
+- **Catalog search** is plain Python (no LLM call): one Latin "skeleton" spelling for
+  Uzbek Latin/Cyrillic, Russian and English, stems, typo tolerance and a minimum score, so
+  a product the shop does not sell gives no result. The method is documented in
+  `catalog/matching.py`.
