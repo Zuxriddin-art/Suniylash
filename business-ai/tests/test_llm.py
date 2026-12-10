@@ -220,7 +220,10 @@ def test_content_round_trips_exactly() -> None:
     assert response.model == "claude-sonnet-5-5"
     assert response.request_id == "req_fake_123"
     assert response.usage == Usage(
-        input_tokens=12, output_tokens=34, cache_read_input_tokens=1500, cache_creation_input_tokens=56
+        input_tokens=12,
+        output_tokens=34,
+        cache_read_input_tokens=1500,
+        cache_creation_input_tokens=56,
     )
     assert response.text() == "Hozir narxini tekshiraman."
     assert [block["name"] for block in response.tool_uses()] == ["search_catalog"]
@@ -238,7 +241,9 @@ def test_fallback_block_round_trips_with_api_field_names() -> None:
     payload["stop_reason"] = "end_turn"
     payload["model"] = "claude-sonnet-5"
     for fallback_on in (True, False):
-        response = call(Recorder(lambda request: json_response(payload)), refusal_fallback=fallback_on)
+        response = call(
+            Recorder(lambda request: json_response(payload)), refusal_fallback=fallback_on
+        )
         assert response.content == payload["content"]
         assert response.model == "claude-sonnet-5"
 
@@ -250,11 +255,14 @@ def test_missing_cache_usage_counts_as_zero() -> None:
     assert response.usage == Usage(input_tokens=5, output_tokens=6)
 
 
-@pytest.mark.parametrize(("stop_details", "expected"), [
-    ({"type": "refusal", "category": "cyber", "explanation": "Made-up reason."}, "cyber"),
-    ({"type": "refusal", "category": None, "explanation": None}, None),
-    (None, None),
-])
+@pytest.mark.parametrize(
+    ("stop_details", "expected"),
+    [
+        ({"type": "refusal", "category": "cyber", "explanation": "Made-up reason."}, "cyber"),
+        ({"type": "refusal", "category": None, "explanation": None}, None),
+        (None, None),
+    ],
+)
 def test_refusal_category(stop_details: dict[str, Any] | None, expected: str | None) -> None:
     payload = copy.deepcopy(RESPONSE_JSON)
     payload.update(content=[], stop_reason="refusal", stop_details=stop_details)

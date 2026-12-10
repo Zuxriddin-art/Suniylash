@@ -39,7 +39,7 @@ from __future__ import annotations
 import copy
 import itertools
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import anthropic
@@ -221,9 +221,7 @@ def build_params(request: LLMRequest) -> dict[str, Any]:
     """
     system = [dict(block) for block in request.system]
     system[-1]["cache_control"] = dict(_EPHEMERAL)
-    caller_markers = _count_cache_markers(request.system[:-1]) + _count_cache_markers(
-        request.tools
-    )
+    caller_markers = _count_cache_markers(request.system[:-1]) + _count_cache_markers(request.tools)
     for message in request.messages:
         content = message.get("content")
         if isinstance(content, list):
