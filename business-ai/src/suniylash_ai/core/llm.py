@@ -298,7 +298,13 @@ class AnthropicLLMClient:
             options["api_key"] = api_key
         if http_client is not None:
             options["http_client"] = http_client
-        client = anthropic.AsyncAnthropic(**options)
+        try:
+            client = anthropic.AsyncAnthropic(**options)
+        except anthropic.CredentialsError:
+            # A profile was selected (ANTHROPIC_PROFILE / ANTHROPIC_CONFIG_DIR) but is broken.
+            raise LLMConfigError(
+                "the Claude credentials profile could not be loaded; run `ant auth login`"
+            ) from None
         if client.api_key is None and client.auth_token is None and client.credentials is None:
             raise LLMConfigError(
                 "no Claude API credentials: set ANTHROPIC_API_KEY or run `ant auth login`"
