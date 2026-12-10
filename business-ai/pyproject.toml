@@ -17,8 +17,8 @@ dependencies = [
 
 [project.optional-dependencies]
 # Pinned so a new release cannot change lint/format rules and break CI unannounced.
-# httpx is needed by FastAPI's TestClient.
-dev = ["pytest==9.2.0", "ruff==0.17.6", "httpx==0.29.0"]
+# httpx2 is the HTTP client Starlette's TestClient (FastAPI's TestClient) uses.
+dev = ["pytest==9.2.0", "ruff==0.17.6", "httpx2==2.18.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

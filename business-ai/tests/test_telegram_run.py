@@ -4,6 +4,10 @@ the CLI's runners are replaced, so no test ever reaches Telegram. All data is ma
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import os
 import pathlib
@@ -11,7 +15,7 @@ import subprocess
 import sys
 
 import pytest
-from aiogram.exceptions import TelegramUnauthorizedError
+from aiogram.exceptions import ClientDecodeError, TelegramUnauthorizedError
 from aiogram.methods import DeleteWebhook, GetMe, GetUpdates, SendMessage, SetWebhook
 from telegram_fakes import CHAT_ID, FAKE_TOKEN, FakeSession, make_bot, make_update, run
 
@@ -25,13 +29,14 @@ from suniylash_ai.channels.telegram import (
     main,
     run_polling,
     set_webhook,
+    tenant_webhook_secret,
     webhook_url,
 )
-from suniylash_ai.config import ENV_VARS
+from suniylash_ai.config import ENV_VARS, WEBHOOK_SECRET_RE
 from suniylash_ai.core import Channel, Message, Role
 
 # Built at runtime so secret scanners do not flag it.
-SECRET = "fake" + "-webhook_secret-" + "42"
+SECRET = "fake" + "-webhook_secret-" + "42" + "0123456789abcdef"  # 38 chars
 
 
 def make_channel(session: FakeSession) -> TelegramChannel:
@@ -66,6 +71,142 @@ def test_run_polling_deletes_webhook_first_then_answers_updates() -> None:
     assert session.closed
 
 
+def test_polling_logs_no_private_data_when_a_reply_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """In polling mode aiogram logs str(exc) of any error a handler raises. Telegram's
+    raw answer inside a ClientDecodeError must never get there."""
+    caplog.set_level(logging.DEBUG)
+    name, reply, text = "SampleFirstName3321", "Maxfiy javob 3321", "Maxfiy savol 3321"
+
+    async def handler(message: Message) -> str:
+        return reply
+
+    def decode_error(method) -> ClientDecodeError:
+        chat = {"id": CHAT_ID, "first_name": name}
+        raw = json.dumps({"ok": True, "result": {"chat": chat, "text": reply}})
+        return ClientDecodeError("Failed to deserialize object", ValueError("bad"), raw)
+
+    async def scenario() -> FakeSession:
+        session = FakeSession()
+        channel = TelegramChannel(FAKE_TOKEN, DEMO_TENANT_ID, handler, bot=make_bot(session))
+        session.fail_with[SendMessage] = [decode_error]
+        session.pending_updates = [make_update(text=text, first_name=name, update_id=10)]
+        tried = asyncio.Event()
+        session.on_call = lambda method: tried.set() if isinstance(method, SendMessage) else None
+        polling = asyncio.create_task(run_polling(channel))
+        await asyncio.wait_for(tried.wait(), timeout=5)
+        await asyncio.wait_for(channel.dispatcher.stop_polling(), timeout=5)
+        await asyncio.wait_for(polling, timeout=5)
+        return session
+
+    run(scenario())
+    assert "ClientDecodeError" in caplog.text
+    assert "Cause exception" not in caplog.text  # aiogram never saw an error
+    for private in (name, reply, text, str(CHAT_ID), FAKE_TOKEN):
+        assert private not in caplog.text
+
+
+def test_run_polling_closes_the_session_when_delete_webhook_fails() -> None:
+    session = FakeSession()
+    session.fail_with[DeleteWebhook] = [
+        lambda method: TelegramUnauthorizedError(method=method, message="Unauthorized")
+    ]
+    with pytest.raises(TelegramUnauthorizedError):
+        run(run_polling(make_channel(session)))
+    assert session.closed
+    assert session.of(GetUpdates) == []
+
+
+# --- webhook server -----------------------------------------------------------------------
+
+
+class FakeServer:
+    """Stands in for uvicorn.Server: nothing listens on a real port."""
+
+    instances: list[FakeServer] = []
+
+    def __init__(self, config, events: list[str], fail_start: bool = False) -> None:
+        self.config = config
+        self.events = events
+        self.fail_start = fail_start
+        self.started = False
+        self.should_exit = False
+        FakeServer.instances.append(self)
+
+    async def serve(self) -> None:
+        await asyncio.sleep(0.02)
+        if self.fail_start:
+            raise SystemExit(3)  # what uvicorn does when it cannot bind
+        self.started = True
+        self.events.append("listening")
+        while not self.should_exit:
+            await asyncio.sleep(0.01)
+        self.events.append("stopped")
+
+
+@pytest.fixture
+def fake_server(monkeypatch: pytest.MonkeyPatch):
+    events: list[str] = []
+    FakeServer.instances = []
+
+    def install(fail_start: bool = False) -> list[str]:
+        monkeypatch.setattr(
+            tg.uvicorn, "Server", lambda config: FakeServer(config, events, fail_start)
+        )
+        return events
+
+    return install
+
+
+def test_webhook_is_set_only_once_the_server_listens(fake_server) -> None:
+    events = fake_server()
+    session = FakeSession()
+
+    def on_call(method) -> None:
+        if isinstance(method, SetWebhook):
+            events.append("set_webhook")
+            FakeServer.instances[-1].should_exit = True  # end the test run
+
+    session.on_call = on_call
+    serving = tg._serve_webhook(
+        make_channel(session), "shop-a", SECRET, "https://bot.example.com", "127.0.0.1", 8080
+    )
+    run(asyncio.wait_for(serving, timeout=5))
+    assert events == ["listening", "set_webhook", "stopped"]
+    (call,) = session.of(SetWebhook)
+    assert call.url == "https://bot.example.com/telegram/shop-a"
+    assert call.secret_token == tenant_webhook_secret(SECRET, "shop-a")
+    assert call.max_connections == 1
+    config = FakeServer.instances[-1].config
+    assert (config.host, config.port) == ("127.0.0.1", 8080)
+
+
+def test_failed_set_webhook_stops_the_server(fake_server) -> None:
+    events = fake_server()
+    session = FakeSession()
+    session.fail_with[SetWebhook] = [
+        lambda method: TelegramUnauthorizedError(method=method, message="Unauthorized")
+    ]
+    serving = tg._serve_webhook(
+        make_channel(session), "shop-a", SECRET, "https://bot.example.com", "0.0.0.0", 80
+    )
+    with pytest.raises(TelegramUnauthorizedError):
+        run(asyncio.wait_for(serving, timeout=5))  # a server left running would time out
+    assert events == ["listening", "stopped"]
+
+
+def test_server_that_cannot_start_sets_no_webhook(fake_server) -> None:
+    fake_server(fail_start=True)
+    session = FakeSession()
+    serving = tg._serve_webhook(
+        make_channel(session), "shop-a", SECRET, "https://bot.example.com", "::", 8443
+    )
+    with pytest.raises(SystemExit):
+        run(asyncio.wait_for(serving, timeout=5))
+    assert session.of(SetWebhook) == []
+
+
 # --- set_webhook --------------------------------------------------------------------------
 
 
@@ -80,8 +221,30 @@ def test_set_webhook_sends_url_secret_and_allowed_updates() -> None:
     (call,) = session.calls
     assert isinstance(call, SetWebhook)
     assert call.url == url
-    assert call.secret_token == SECRET
+    assert call.secret_token == tenant_webhook_secret(SECRET, "shop-a")
+    assert call.secret_token != SECRET  # the master secret never leaves the server
     assert call.allowed_updates == ["message"]
+    assert call.max_connections == 1  # one chat's updates arrive in order
+
+
+def test_tenant_webhook_secret_is_hmac_sha256_base64url() -> None:
+    expected = (
+        base64.urlsafe_b64encode(hmac.new(SECRET.encode(), b"shop-a", hashlib.sha256).digest())
+        .rstrip(b"=")
+        .decode()
+    )
+    derived = tenant_webhook_secret(SECRET, "shop-a")
+    assert derived == expected
+    assert len(derived) == 43
+    assert WEBHOOK_SECRET_RE.fullmatch(derived)  # a secret_token Telegram accepts
+    assert derived != tenant_webhook_secret(SECRET, "shop-b")
+    assert derived != tenant_webhook_secret(SECRET + "x", "shop-a")
+
+
+@pytest.mark.parametrize(("master", "slug"), [("bad secret", "shop-a"), (SECRET, "bad/slug")])
+def test_tenant_webhook_secret_rejects_bad_input(master: str, slug: str) -> None:
+    with pytest.raises(ValueError):
+        tenant_webhook_secret(master, slug)
 
 
 @pytest.mark.parametrize(
@@ -93,6 +256,8 @@ def test_set_webhook_sends_url_secret_and_allowed_updates() -> None:
         ("https://bot.example.com", "", SECRET),
         ("https://bot.example.com", "shop-a", "bad secret"),
         ("https://bot.example.com", "shop-a", ""),
+        ("https://bot.example.com:22", "shop-a", SECRET),
+        ("https://bot.example.com/?", "shop-a", SECRET),
     ],
 )
 def test_set_webhook_rejects_bad_input_without_calling_telegram(
@@ -238,7 +403,7 @@ def test_main_webhook_passes_settings(
             ["--mode", "webhook", "--slug", "bad/slug"],
             "slug",
         ),
-        ({"TELEGRAM_BOT_TOKEN": FAKE_TOKEN, "TELEGRAM_WEBHOOK_SECRET": "bad secret"}, [], "1-256"),
+        ({"TELEGRAM_BOT_TOKEN": FAKE_TOKEN, "TELEGRAM_WEBHOOK_SECRET": "bad secret"}, [], "32-256"),
     ],
 )
 def test_main_setup_errors_exit_2_without_leaking(

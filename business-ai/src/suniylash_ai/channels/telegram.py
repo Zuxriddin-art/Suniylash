@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import hmac
 import json
 import logging
 import re
 import sys
 import traceback
+import unicodedata
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
@@ -28,20 +31,28 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType, ContentType
 from aiogram.exceptions import (
+    AiogramError,
     TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
     TelegramRetryAfter,
 )
+from aiogram.types import LinkPreviewOptions, Update
 from aiogram.types import Message as TelegramMessage
-from aiogram.types import Update
 from aiogram.utils.token import TokenValidationError
 from fastapi import FastAPI, HTTPException, Request, Response
 from starlette.requests import ClientDisconnect
 
 from suniylash_ai.channels.base import ReplyHandler
-from suniylash_ai.config import TELEGRAM_MODES, WEBHOOK_SECRET_RE, ConfigError, load_settings
+from suniylash_ai.config import (
+    MIN_WEBHOOK_SECRET_LENGTH,
+    TELEGRAM_MODES,
+    WEBHOOK_SECRET_RE,
+    ConfigError,
+    is_public_base_url,
+    load_settings,
+)
 from suniylash_ai.core.language import Language
 from suniylash_ai.core.message import Channel, Message, Role
 from suniylash_ai.core.validation import require_id
@@ -51,26 +62,48 @@ logger = logging.getLogger(__name__)
 # sendMessage accepts 1-4096 characters. Parts are measured in UTF-16 code units (an
 # emoji counts as two), which is never less than Telegram's own count.
 TELEGRAM_TEXT_LIMIT = 4096
-# On a flood-control error, wait at most this long before the single retry.
+# A reply is sent as at most this many messages; the rest is dropped.
+MAX_PARTS = 10
+# On a flood-control error, Telegram says how long to wait. Up to this long, the reply
+# waits that time and is retried once; a longer wait drops it at once.
 RETRY_AFTER_CAP_SECONDS = 30.0
 # Telegram shows "typing..." for up to 5 seconds, so it is renewed a bit sooner.
 TYPING_INTERVAL_SECONDS = 4.0
 # A reply handler that takes longer is stopped, so one stuck call cannot block the
 # chat's later messages forever.
 HANDLER_TIMEOUT_SECONDS = 120.0
+# At most this many reply handlers (assistant calls) run at once in one process, across
+# all tenants' bots; the rest wait their turn. Keeps a burst of customers from
+# overloading the assistant and its API limits.
+MAX_CONCURRENT_HANDLERS = 16
+# At most this many messages of one chat are queued, the one being answered included.
+# More are dropped, so one flooding sender cannot pile up unbounded work.
+MAX_PENDING_PER_CHAT = 10
 
 # Webhook mode.
 SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
 MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 # The only update type the bot asks Telegram for (setWebhook and getUpdates).
 ALLOWED_UPDATES = ("message",)
-# On shutdown, updates still being answered get this long to finish.
+# On shutdown, updates still being answered get this long to finish; cancelled ones then
+# get CANCEL_GRACE_SECONDS to unwind before shutdown goes on without them.
 SHUTDOWN_GRACE_SECONDS = 10.0
+CANCEL_GRACE_SECONDS = 5.0
 # Tenant slugs appear in the webhook URL path.
 SLUG_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 # Kinds whose caption is read as the customer's text.
-CAPTION_KINDS = frozenset({ContentType.PHOTO.value, ContentType.DOCUMENT.value})
+CAPTION_KINDS = frozenset(
+    kind.value
+    for kind in (
+        ContentType.PHOTO,
+        ContentType.DOCUMENT,
+        ContentType.VIDEO,
+        ContentType.ANIMATION,
+        ContentType.AUDIO,
+        ContentType.VOICE,
+    )
+)
 # Kinds a customer sends on purpose that the assistant cannot read yet. Without readable
 # text they get TEXT_ONLY_NOTE. Service messages (a new chat background, an auto-delete
 # timer, ...) and unknown kinds are ignored silently.
@@ -171,7 +204,8 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def _readable_text(tg_message: TelegramMessage) -> str | None:
-    """The message text, or the caption of a photo or document; None if blank."""
+    """The message text, or the caption of a photo, file, video, GIF, audio or voice
+    message; None if blank."""
     if tg_message.text is not None:
         text: str | None = tg_message.text
     elif str(tg_message.content_type) in CAPTION_KINDS:
@@ -199,7 +233,7 @@ def update_to_message(update: Update, tenant_id: int) -> Message | None:
     """Map a Telegram update to a customer :class:`Message`, or None.
 
     Only ``message`` updates in private chats from people are mapped, and only when
-    they carry text: the message text, or the caption of a photo or document. Every
+    they carry text: the message text, or a caption (see :data:`CAPTION_KINDS`). Every
     other update gives None; :func:`needs_text_only_note` says which of those get
     :data:`TEXT_ONLY_NOTE`.
 
@@ -249,12 +283,54 @@ def _fitting_prefix(text: str, limit: int) -> int:
     return len(text)
 
 
+_ZWJ = "\u200d"
+
+
+def _attaches_to_previous(text: str, index: int) -> bool:
+    """True if ``text[index]`` belongs with the character before it, so no cut may go
+    between them: a combining mark, variation selector or keycap mark, an emoji skin
+    tone or tag, either side of a zero-width joiner, the low half of a surrogate pair,
+    or the second letter of a flag."""
+    char, before = text[index], text[index - 1]
+    code = ord(char)
+    if (
+        unicodedata.category(char).startswith("M")
+        or char == _ZWJ
+        or before == _ZWJ
+        or 0x1F3FB <= code <= 0x1F3FF  # skin tones
+        or 0xE0020 <= code <= 0xE007F  # tags (subdivision flags)
+        or (0xDC00 <= code <= 0xDFFF and 0xD800 <= ord(before) <= 0xDBFF)
+    ):
+        return True
+    if _is_regional_indicator(char) and _is_regional_indicator(before):
+        # Flags are pairs of these letters: count the run to see where pairs start.
+        run = 0
+        while index - 1 - run >= 0 and _is_regional_indicator(text[index - 1 - run]):
+            run += 1
+        return run % 2 == 1
+    return False
+
+
+def _is_regional_indicator(char: str) -> bool:
+    return 0x1F1E6 <= ord(char) <= 0x1F1FF
+
+
+def _safe_cut(text: str, cut: int) -> int:
+    """Move a mid-word cut back to the start of the character sequence it would split.
+    Keeps ``cut`` when the whole sequence is longer than a part (it cannot fit)."""
+    position = cut
+    while 0 < position < len(text) and _attaches_to_previous(text, position):
+        position -= 1
+    return position if position > 0 else cut
+
+
 def split_text(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
     """Split ``text`` into parts of at most ``limit`` UTF-16 code units.
 
     Each cut is made at the last paragraph break (blank line) that fits, else the last
-    line break, else the last space, else mid-word. Whitespace around a cut is dropped.
-    Blank text gives an empty list.
+    line break, else the last space, else mid-word, never inside an emoji sequence, a
+    letter with its accents or a surrogate pair (see :func:`_safe_cut`). Whitespace
+    around a cut is dropped. Blank text gives an empty list.
     """
     if limit < 2:
         raise ValueError("limit must be at least 2")
@@ -265,7 +341,7 @@ def split_text(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
         if fit == len(rest):
             parts.append(rest)
             break
-        cut = fit
+        cut = _safe_cut(rest, fit)
         for separator in ("\n\n", "\n", " "):
             # A separator may start right at the limit: it is dropped, not sent.
             position = rest.rfind(separator, 0, fit + len(separator))
@@ -283,6 +359,28 @@ class _ChatLock:
     users: int = 0
 
 
+class _LoopSemaphore:
+    """One semaphore shared by every channel running in the current event loop.
+
+    asyncio primitives belong to one event loop, so a new loop (a restart, or each test)
+    gets a fresh semaphore, sized by MAX_CONCURRENT_HANDLERS at that moment.
+    """
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._semaphore: asyncio.Semaphore | None = None
+
+    def get(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._loop is not loop:
+            self._loop = loop
+            self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_HANDLERS)
+        return self._semaphore
+
+
+_handler_slots = _LoopSemaphore()
+
+
 class TelegramChannel:
     """One tenant's Telegram bot: receives customer messages and sends the replies.
 
@@ -292,8 +390,8 @@ class TelegramChannel:
     app from :func:`create_webhook_app` (production).
 
     Replies are sent as plain text: no ``parse_mode``, so model output can never inject
-    HTML or Markdown. Messages from one chat are handled one at a time in arrival
-    order; different chats are handled concurrently.
+    HTML or Markdown, and with link previews off. Messages from one chat are handled one
+    at a time in arrival order; different chats are handled concurrently.
 
     ``bot`` replaces the Bot made from ``token``; tests pass one with a fake session.
     It must use the same token.
@@ -328,12 +426,24 @@ class TelegramChannel:
         await self.handle_update(event_update)
 
     async def handle_update(self, update: Update) -> None:
-        """Answer one update. Telegram and handler errors are logged, never raised.
+        """Answer one update. Errors are logged (type only), never raised.
 
         Updates that are not a person's new message in a private chat are ignored, and
         so are service messages. A message the assistant cannot read (sticker, voice,
         ...) gets :data:`TEXT_ONLY_NOTE` in the customer's Telegram language.
         """
+        try:
+            await self._handle(update)
+        except Exception as exc:
+            # Some errors quote Telegram's raw answer (names, chat id, our reply), so only
+            # the type is logged. Not raising also keeps aiogram from logging str(exc).
+            logger.error(
+                "tenant %s: answering an update failed with %s",
+                self.tenant_id,
+                type(exc).__name__,
+            )
+
+    async def _handle(self, update: Update) -> None:
         tg_message = customer_message(update)
         if tg_message is None:
             return
@@ -341,7 +451,14 @@ class TelegramChannel:
         if message is None and not needs_text_only_note(update):
             return  # e.g. a service message or a photo in an album without a caption
         chat_id = tg_message.chat.id
-        async with self._chat_turn(chat_id):
+        async with self._chat_turn(chat_id) as admitted:
+            if not admitted:
+                logger.warning(
+                    "tenant %s: a chat already has %d messages queued; a new one was dropped",
+                    self.tenant_id,
+                    MAX_PENDING_PER_CHAT,
+                )
+                return
             if message is None:
                 user = tg_message.from_user
                 language_code = user.language_code if user is not None else None
@@ -352,13 +469,19 @@ class TelegramChannel:
                 await self.send_text(chat_id, reply)
 
     async def _ask(self, chat_id: int, message: Message) -> str | None:
-        """Call the reply handler while showing "typing..."; None on any failure."""
-        deadline = asyncio.timeout(HANDLER_TIMEOUT_SECONDS)
+        """Call the reply handler while showing "typing..."; None on any failure.
+
+        The call waits for one of MAX_CONCURRENT_HANDLERS slots first; its timeout starts
+        once it has one.
+        """
+        deadline: asyncio.Timeout | None = None
         try:
-            async with self._typing(chat_id), deadline:
-                reply = await self._on_message(message)
+            async with self._typing(chat_id), _handler_slots.get():
+                deadline = asyncio.timeout(HANDLER_TIMEOUT_SECONDS)
+                async with deadline:
+                    reply = await self._on_message(message)
         except Exception as exc:
-            if isinstance(exc, TimeoutError) and deadline.expired():
+            if isinstance(exc, TimeoutError) and deadline is not None and deadline.expired():
                 logger.error(
                     "tenant %s: reply handler took over %.0f s and was stopped; no reply sent",
                     self.tenant_id,
@@ -387,9 +510,18 @@ class TelegramChannel:
         """Send ``text`` as plain text, split to Telegram's limit.
 
         Returns True if every part was sent. Blank text sends nothing and returns True.
-        After a part fails, the rest are not sent.
+        After a part fails, the rest are not sent. At most MAX_PARTS parts are sent.
         """
-        for part in split_text(text):
+        parts = split_text(text)
+        if len(parts) > MAX_PARTS:
+            logger.warning(
+                "tenant %s: a reply needs %d messages; only the first %d are sent",
+                self.tenant_id,
+                len(parts),
+                MAX_PARTS,
+            )
+            parts = parts[:MAX_PARTS]
+        for part in parts:
             if not await self._send_part(chat_id, part):
                 return False
         return True
@@ -398,7 +530,13 @@ class TelegramChannel:
         retried = False
         while True:
             try:
-                await self.bot.send_message(chat_id=chat_id, text=text, parse_mode=None)
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode=None,
+                    # No preview cards for links the reply (model output) may contain.
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
                 return True
             except TelegramRetryAfter as exc:
                 if retried:
@@ -407,8 +545,17 @@ class TelegramChannel:
                         self.tenant_id,
                     )
                     return False
+                delay = max(float(exc.retry_after), 0.0)
+                if delay > RETRY_AFTER_CAP_SECONDS:
+                    logger.warning(
+                        "tenant %s: Telegram rate limit asks for %.0f s, over the %.0f s cap; "
+                        "reply dropped",
+                        self.tenant_id,
+                        delay,
+                        RETRY_AFTER_CAP_SECONDS,
+                    )
+                    return False
                 retried = True
-                delay = min(max(float(exc.retry_after), 0.0), RETRY_AFTER_CAP_SECONDS)
                 logger.warning(
                     "tenant %s: Telegram rate limit; retrying once in %.0f s",
                     self.tenant_id,
@@ -433,6 +580,15 @@ class TelegramChannel:
             except TelegramAPIError as exc:
                 logger.error(
                     "tenant %s: Telegram API error %s while sending a reply; dropped",
+                    self.tenant_id,
+                    type(exc).__name__,
+                )
+                return False
+            except AiogramError as exc:
+                # E.g. ClientDecodeError, whose text holds Telegram's raw answer with the
+                # customer's name and our reply: log the type only.
+                logger.error(
+                    "tenant %s: aiogram error %s while sending a reply; dropped",
                     self.tenant_id,
                     type(exc).__name__,
                 )
@@ -462,19 +618,23 @@ class TelegramChannel:
             await asyncio.sleep(TYPING_INTERVAL_SECONDS)
 
     @asynccontextmanager
-    async def _chat_turn(self, chat_id: int) -> AsyncIterator[None]:
+    async def _chat_turn(self, chat_id: int) -> AsyncIterator[bool]:
         """Hold the chat's lock, so its messages are answered one at a time, in order.
 
-        asyncio.Lock wakes waiters first-come first-served. The lock is removed when no
-        task holds or waits for it, so idle chats use no memory.
+        Yields False at once, without the lock, when MAX_PENDING_PER_CHAT messages of the
+        chat are already queued. asyncio.Lock wakes waiters first-come first-served. The
+        lock is removed when no task holds or waits for it, so idle chats use no memory.
         """
         entry = self._chat_locks.get(chat_id)
         if entry is None:
             entry = self._chat_locks[chat_id] = _ChatLock(asyncio.Lock())
+        elif entry.users >= MAX_PENDING_PER_CHAT:
+            yield False
+            return
         entry.users += 1
         try:
             async with entry.lock:
-                yield
+                yield True
         finally:
             entry.users -= 1
             if entry.users == 0:
@@ -489,8 +649,12 @@ class TelegramChannel:
 
 
 def _check_secret(secret: object) -> str:
-    if not isinstance(secret, str) or not WEBHOOK_SECRET_RE.fullmatch(secret):
-        raise ValueError("webhook secret must be 1-256 characters of A-Z, a-z, 0-9, _ and -")
+    if (
+        not isinstance(secret, str)
+        or not WEBHOOK_SECRET_RE.fullmatch(secret)
+        or len(secret) < MIN_WEBHOOK_SECRET_LENGTH
+    ):
+        raise ValueError("webhook secret must be 32-256 characters of A-Z, a-z, 0-9, _ and -")
     return secret
 
 
@@ -500,11 +664,26 @@ def _check_slug(slug: object) -> str:
     return slug
 
 
+def tenant_webhook_secret(master_secret: str, slug: str) -> str:
+    """The webhook secret for one tenant's bot, derived from the master secret.
+
+    It is base64url without padding of HMAC-SHA256(master_secret, slug): 43 characters
+    that Telegram accepts. Each bot gets its own, so a leaked secret exposes one bot
+    only, and the master secret is never sent to Telegram.
+    """
+    key = _check_secret(master_secret).encode("ascii")
+    digest = hmac.new(key, _check_slug(slug).encode("ascii"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _valid_content_length(value: str) -> bool:
+    # isdigit() alone accepts non-ASCII digits such as "²", and a huge number of digits
+    # would make int() slow or fail.
+    return value.isascii() and value.isdigit() and len(value) <= 12
+
+
 async def _read_body(request: Request, limit: int) -> bytes | None:
-    """The request body, or None as soon as it is known to be over ``limit`` bytes."""
-    declared = request.headers.get("content-length")
-    if declared is not None and declared.isdigit() and int(declared) > limit:
-        return None
+    """The request body, or None as soon as it grows over ``limit`` bytes."""
     body = bytearray()
     async with aclosing(request.stream()) as chunks:
         async for chunk in chunks:
@@ -534,7 +713,11 @@ async def _finish(tasks: set[asyncio.Task[None]], grace: float) -> None:
         logger.warning("cancelling %d update(s) still running at shutdown", len(late))
         for task in late:
             task.cancel()
-        await asyncio.wait(late)
+        _, stuck = await asyncio.wait(late, timeout=CANCEL_GRACE_SECONDS)
+        if stuck:
+            logger.error(
+                "%d update(s) did not stop when cancelled; shutting down anyway", len(stuck)
+            )
 
 
 def create_webhook_app(channels: Mapping[str, TelegramChannel], secret: str) -> FastAPI:
@@ -542,20 +725,24 @@ def create_webhook_app(channels: Mapping[str, TelegramChannel], secret: str) -> 
 
     ``POST /telegram/{tenant_slug}`` takes the updates for ``channels[tenant_slug]``:
 
-    - The ``X-Telegram-Bot-Api-Secret-Token`` header must equal ``secret`` (compared
-      in constant time), else 401 and nothing is read or processed. Telegram sends it
-      when the webhook was set with the same secret (see :func:`set_webhook`).
-    - Unknown slug: 404. Body over 1 MB: 413. Invalid JSON or not an update: 400.
-      (Telegram retries non-2xx answers a limited number of times, then gives up.)
+    - The ``X-Telegram-Bot-Api-Secret-Token`` header must equal that tenant's secret,
+      ``tenant_webhook_secret(secret, tenant_slug)`` (compared in constant time), else
+      401 and nothing is read or processed. :func:`set_webhook` gives Telegram the same
+      secret. The check comes first, so unknown slugs are not revealed.
+    - Then, in order: unknown slug, 404; a Content-Length that is not a plain number,
+      400; a body over 1 MB, 413; invalid JSON or not an update, 400. An object with a
+      number ``update_id`` that still fails validation is a real update this aiogram
+      cannot read: it gets 200 and is dropped, because Telegram would redeliver it
+      after any other answer.
     - Otherwise 200 at once; the update is answered in a background task, so Telegram
       never times out and redelivers. If it does redeliver, the storage layer stores
       each ``external_message_id`` once.
 
     ``GET /healthz`` answers ``{"status": "ok"}``. On shutdown, updates still being
-    answered get ``SHUTDOWN_GRACE_SECONDS`` to finish, then the bots' HTTP sessions
-    are closed.
+    answered get ``SHUTDOWN_GRACE_SECONDS`` to finish and are then cancelled (they get
+    ``CANCEL_GRACE_SECONDS`` to unwind); then every bot's HTTP session is closed.
     """
-    expected = _check_secret(secret).encode("ascii")
+    _check_secret(secret)
     routes = dict(channels)
     for slug in routes:
         _check_slug(slug)
@@ -569,15 +756,30 @@ def create_webhook_app(channels: Mapping[str, TelegramChannel], secret: str) -> 
         finally:
             await _finish(tasks, SHUTDOWN_GRACE_SECONDS)
             for channel in routes.values():
-                await channel.close()
+                try:
+                    await channel.close()
+                except Exception as exc:  # close the other bots anyway
+                    logger.error(
+                        "tenant %s: closing the bot session failed with %s",
+                        channel.tenant_id,
+                        type(exc).__name__,
+                    )
 
-    # No /docs or /openapi.json: this app is reachable from the internet.
+    # No /docs or /openapi.json: this app is reachable from the internet. FastAPI's
+    # OpenTelemetry is off, so no request data can reach an exporter set up elsewhere.
     app = FastAPI(
         title="Suniylash Telegram webhook",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
         lifespan=lifespan,
+        telemetry={
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+            "auto_configure": False,
+        },
     )
 
     @app.get("/healthz")
@@ -588,24 +790,59 @@ def create_webhook_app(channels: Mapping[str, TelegramChannel], secret: str) -> 
     async def receive_update(tenant_slug: str, request: Request) -> Response:
         given = request.headers.get(SECRET_HEADER)
         # Starlette decodes header bytes as latin-1, so encoding back gives the raw bytes.
-        if given is None or not hmac.compare_digest(given.encode("latin-1"), expected):
-            logger.warning("webhook request with a missing or wrong secret rejected")
+        if (
+            given is None
+            or not SLUG_RE.fullmatch(tenant_slug)
+            or not hmac.compare_digest(
+                given.encode("latin-1"),
+                tenant_webhook_secret(secret, tenant_slug).encode("ascii"),
+            )
+        ):
+            logger.info("webhook request with a missing or wrong secret rejected")
             raise HTTPException(status_code=401, detail="unauthorized")
         channel = routes.get(tenant_slug)
         if channel is None:
+            logger.info("webhook request for an unknown bot rejected")
             raise HTTPException(status_code=404, detail="unknown bot")
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            if not _valid_content_length(declared):
+                logger.info("tenant %s: bad Content-Length rejected", channel.tenant_id)
+                raise HTTPException(status_code=400, detail="bad content-length")
+            if int(declared) > MAX_WEBHOOK_BODY_BYTES:
+                logger.info("tenant %s: webhook body over 1 MB rejected", channel.tenant_id)
+                raise HTTPException(status_code=413, detail="body too large")
         try:
             body = await _read_body(request, MAX_WEBHOOK_BODY_BYTES)
         except ClientDisconnect:
             raise HTTPException(status_code=400, detail="incomplete body") from None
         if body is None:
+            logger.info("tenant %s: webhook body over 1 MB rejected", channel.tenant_id)
             raise HTTPException(status_code=413, detail="body too large")
         try:
-            update = Update.model_validate(json.loads(body), context={"bot": channel.bot})
-        except (ValueError, RecursionError) as exc:
-            # ValueError covers bad JSON, bad UTF-8 and pydantic's ValidationError.
-            logger.warning(
-                "tenant %s: webhook body is not a valid update (%s)",
+            data = json.loads(body)
+        except (ValueError, RecursionError) as exc:  # bad JSON or UTF-8, or nested too deep
+            logger.info(
+                "tenant %s: webhook body is not JSON (%s)", channel.tenant_id, type(exc).__name__
+            )
+            raise HTTPException(status_code=400, detail="invalid update") from None
+        try:
+            update = Update.model_validate(data, context={"bot": channel.bot})
+        except (ValueError, RecursionError) as exc:  # pydantic's ValidationError is a ValueError
+            # The error text quotes the input (customer text): log its type only.
+            update_id = data.get("update_id") if isinstance(data, dict) else None
+            if type(update_id) is int:
+                # A real update this aiogram version cannot read. Answering 400 would make
+                # Telegram deliver it again and again, so it is dropped.
+                logger.warning(
+                    "tenant %s: update %d does not validate (%s); dropped",
+                    channel.tenant_id,
+                    update_id,
+                    type(exc).__name__,
+                )
+                return Response(status_code=200)
+            logger.info(
+                "tenant %s: webhook body is not an update (%s)",
                 channel.tenant_id,
                 type(exc).__name__,
             )
@@ -622,21 +859,29 @@ def create_webhook_app(channels: Mapping[str, TelegramChannel], secret: str) -> 
 
 
 def webhook_url(base_url: str, slug: str) -> str:
-    """``{base_url}/telegram/{slug}``. Telegram only calls https URLs."""
-    if not isinstance(base_url, str) or not base_url.lower().startswith("https://"):
-        raise ValueError("base_url must start with https://")
+    """``{base_url}/telegram/{slug}``. ``base_url`` must pass the PUBLIC_BASE_URL rules:
+    https, and a port Telegram calls."""
+    if not is_public_base_url(base_url):
+        raise ValueError(
+            "base_url must be an https:// URL on port 443, 80, 88 or 8443 (see PUBLIC_BASE_URL)"
+        )
     return f"{base_url.rstrip('/')}/telegram/{_check_slug(slug)}"
 
 
 async def set_webhook(channel: TelegramChannel, base_url: str, slug: str, secret: str) -> str:
     """Ask Telegram to post this bot's updates to ``{base_url}/telegram/{slug}``.
 
-    Telegram then sends ``secret`` in the ``X-Telegram-Bot-Api-Secret-Token`` header and
-    only ``message`` updates. Returns the webhook URL. This calls the real Bot API.
+    Telegram then sends ``tenant_webhook_secret(secret, slug)`` in the
+    ``X-Telegram-Bot-Api-Secret-Token`` header, and only ``message`` updates, over one
+    connection at a time, so one chat's updates arrive in order (the endpoint answers in
+    milliseconds). Returns the webhook URL. This calls the real Bot API.
     """
     url = webhook_url(base_url, slug)
     await channel.bot.set_webhook(
-        url=url, secret_token=_check_secret(secret), allowed_updates=list(ALLOWED_UPDATES)
+        url=url,
+        secret_token=tenant_webhook_secret(secret, slug),
+        allowed_updates=list(ALLOWED_UPDATES),
+        max_connections=1,
     )
     return url
 
@@ -647,7 +892,11 @@ async def run_polling(channel: TelegramChannel) -> None:
     Any webhook is deleted first, because Telegram refuses polling while one is set.
     Updates still being answered at shutdown get ``SHUTDOWN_GRACE_SECONDS`` to finish.
     """
-    await channel.bot.delete_webhook(drop_pending_updates=False)
+    try:
+        await channel.bot.delete_webhook(drop_pending_updates=False)
+    except BaseException:
+        await channel.close()  # start_polling would have closed it; it never ran
+        raise
     await channel.dispatcher.start_polling(
         channel.bot,
         allowed_updates=list(ALLOWED_UPDATES),
@@ -680,11 +929,25 @@ async def echo_reply(message: Message) -> str:
 async def _serve_webhook(
     channel: TelegramChannel, slug: str, secret: str, base_url: str, host: str, port: int
 ) -> None:
-    url = await set_webhook(channel, base_url, slug, secret)
-    logger.info("webhook set: Telegram will post updates to %s", url)
+    """Serve the webhook app, and set the webhook once the server is listening (Telegram
+    may post right away). If setting it fails, the server stops and the error is raised."""
     app = create_webhook_app({slug: channel}, secret)
     level = logging.getLevelName(logging.getLogger().getEffectiveLevel()).lower()
-    await uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level=level)).serve()
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level=level))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+        if serving.done():
+            await serving  # it stopped before listening (e.g. port taken): raise why
+            return
+        await asyncio.sleep(0.05)
+    try:
+        url = await set_webhook(channel, base_url, slug, secret)
+    except BaseException:
+        server.should_exit = True
+        await serving
+        raise
+    logger.info("webhook set: Telegram will post updates to %s", url)
+    await serving
 
 
 def main(argv: Sequence[str] | None = None) -> int:

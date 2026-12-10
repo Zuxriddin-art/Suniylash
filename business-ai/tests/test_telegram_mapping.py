@@ -6,6 +6,7 @@ import pytest
 from telegram_fakes import CHAT_ID, KIND_PAYLOADS, SENT_AT, SERVICE_PAYLOADS, make_update
 
 from suniylash_ai.channels.telegram import (
+    CAPTION_KINDS,
     TEXT_ONLY_NOTE,
     CannedText,
     customer_message,
@@ -77,13 +78,21 @@ def test_created_at_from_naive_date_is_taken_as_utc() -> None:
     assert message.created_at == datetime(2025, 1, 2, 3, 4, tzinfo=UTC)
 
 
-@pytest.mark.parametrize("kind", ["photo", "document"])
-def test_caption_of_photo_or_document_is_the_text(kind: str) -> None:
+CAPTIONED = ["photo", "document", "video", "animation", "audio", "voice"]
+
+
+def test_caption_kinds_are_the_six_media_kinds() -> None:
+    assert sorted(CAPTION_KINDS) == sorted(CAPTIONED)
+
+
+@pytest.mark.parametrize("kind", CAPTIONED)
+def test_caption_of_media_is_the_text(kind: str) -> None:
     update = make_update(caption="Bu ko'k rangda bormi?", **KIND_PAYLOADS[kind])
     message = update_to_message(update, TENANT_ID)
     assert message is not None
     assert message.text == "Bu ko'k rangda bormi?"
     assert message.meta["kind"] == kind
+    assert not needs_text_only_note(update)
 
 
 @pytest.mark.parametrize(
@@ -96,8 +105,9 @@ def test_unsupported_kinds_give_none(kind: str) -> None:
     assert customer_message(update) is not None
 
 
-@pytest.mark.parametrize("kind", ["video", "audio"])
-def test_captions_of_other_media_are_not_read(kind: str) -> None:
+@pytest.mark.parametrize("kind", ["sticker", "video_note", "location", "contact"])
+def test_captions_are_read_only_on_media_kinds(kind: str) -> None:
+    # Telegram does not caption these; if one ever came, it is not read.
     update = make_update(caption="Narxi qancha?", **KIND_PAYLOADS[kind])
     assert update_to_message(update, TENANT_ID) is None
     assert customer_message(update) is not None
@@ -176,7 +186,7 @@ def test_unreadable_kinds_need_the_note(kind: str) -> None:
     assert needs_text_only_note(make_update(**KIND_PAYLOADS[kind]))
 
 
-@pytest.mark.parametrize("kind", ["video", "audio"])
+@pytest.mark.parametrize("kind", ["sticker", "video_note"])
 def test_unread_captions_still_need_the_note(kind: str) -> None:
     assert needs_text_only_note(make_update(caption="Narxi?", **KIND_PAYLOADS[kind]))
 
@@ -195,8 +205,9 @@ def test_album_items_without_caption_get_no_note() -> None:
     assert not needs_text_only_note(update)
 
 
-def test_album_item_with_caption_is_mapped() -> None:
-    update = make_update(media_group_id="album-1", caption="Shu ikkisi", **KIND_PAYLOADS["photo"])
+@pytest.mark.parametrize("kind", ["photo", "video"])
+def test_album_item_with_caption_is_mapped(kind: str) -> None:
+    update = make_update(media_group_id="album-1", caption="Shu ikkisi", **KIND_PAYLOADS[kind])
     message = update_to_message(update, TENANT_ID)
     assert message is not None
     assert message.text == "Shu ikkisi"

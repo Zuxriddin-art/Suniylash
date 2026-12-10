@@ -28,6 +28,11 @@ DEFAULT_TELEGRAM_MODE = "polling"
 TELEGRAM_MODES = frozenset({"polling", "webhook"})
 # Telegram's rule for setWebhook's secret_token: 1-256 characters of A-Z, a-z, 0-9, _ and -.
 WEBHOOK_SECRET_RE = re.compile(r"[A-Za-z0-9_-]{1,256}")
+# Our master webhook secret derives every bot's secret_token, so it must be long enough
+# that it cannot be guessed (the generator in .env.example makes 43 characters).
+MIN_WEBHOOK_SECRET_LENGTH = 32
+# The only ports Telegram sends webhooks to.
+TELEGRAM_WEBHOOK_PORTS = frozenset({443, 80, 88, 8443})
 
 # Field name -> environment variable name.
 ENV_VARS: dict[str, str] = {
@@ -206,10 +211,12 @@ def load_settings(
 
 def _parse_webhook_secret(env: Mapping[str, str]) -> str | None:
     value = _get(env, "telegram_webhook_secret")
-    if value is not None and not WEBHOOK_SECRET_RE.fullmatch(value):
+    if value is not None and (
+        not WEBHOOK_SECRET_RE.fullmatch(value) or len(value) < MIN_WEBHOOK_SECRET_LENGTH
+    ):
         # Never echo the value: it is a secret.
         raise ConfigError(
-            "TELEGRAM_WEBHOOK_SECRET must be 1-256 characters of A-Z, a-z, 0-9, _ and -"
+            "TELEGRAM_WEBHOOK_SECRET must be 32-256 characters of A-Z, a-z, 0-9, _ and -"
         )
     return value
 
@@ -224,28 +231,31 @@ def _parse_telegram_mode(env: Mapping[str, str]) -> str:
     return mode
 
 
-def _is_public_https_url(value: str) -> bool:
-    """True for ``https://host[:port][/path]`` with no credentials, query or fragment."""
+def is_public_base_url(value: object) -> bool:
+    """True for ``https://host[:port][/path]`` that Telegram can call: no credentials, no
+    ``?`` or ``#`` at all, no spaces or control characters, and if a port is given, one of
+    443, 80, 88 or 8443 written plainly (not ``:0443``)."""
+    if not isinstance(value, str) or "?" in value or "#" in value:
+        return False
+    if any(char.isspace() or not char.isprintable() for char in value):
+        return False
     try:
         parts = urlsplit(value)
         port = parts.port  # raises ValueError for a bad port such as ":99999"
     except ValueError:
         return False
-    return (
-        parts.scheme == "https"
-        and bool(parts.hostname)
-        and parts.username is None
-        and not parts.query
-        and not parts.fragment
-        and (port is None or port > 0)
-    )
+    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc:
+        return False
+    if port is None:
+        return not parts.netloc.endswith(":")
+    return port in TELEGRAM_WEBHOOK_PORTS and parts.netloc.endswith(f":{port}")
 
 
 def _parse_public_base_url(env: Mapping[str, str]) -> str | None:
     value = _get(env, "public_base_url")
-    if value is not None and not _is_public_https_url(value):
+    if value is not None and not is_public_base_url(value):
         raise ConfigError(
-            "PUBLIC_BASE_URL must be an https:// URL with a host and no query, such as "
-            "https://bot.example.com"
+            "PUBLIC_BASE_URL must be an https:// URL with a host, no query and no spaces, "
+            "on port 443, 80, 88 or 8443 if a port is given, such as https://bot.example.com"
         )
     return value

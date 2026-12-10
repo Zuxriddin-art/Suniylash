@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 
@@ -10,6 +11,7 @@ import pytest
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import (
+    ClientDecodeError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
@@ -27,6 +29,7 @@ from telegram_fakes import (
     make_bot,
     make_update,
     run,
+    wire_fields,
 )
 
 from suniylash_ai.channels import telegram as tg
@@ -82,7 +85,7 @@ def squash(text: str) -> str:
     return "".join(text.split())
 
 
-def retry_after(seconds: int):
+def retry_after(seconds: float):
     return lambda method: TelegramRetryAfter(
         method=method, message="Too Many Requests: retry later", retry_after=seconds
     )
@@ -130,6 +133,40 @@ def test_replies_are_plain_text_even_if_the_bot_default_is_html() -> None:
     assert send.parse_mode is None
     assert send.entities is None
     assert send.text == "<b>bold?</b> *star* _under_"
+
+
+@pytest.mark.parametrize("default_mode", [None, "HTML"])
+def test_what_goes_over_the_wire_is_plain_text_without_previews(default_mode: str | None) -> None:
+    reply = "<b>Narxlar</b> https://example.com/narx *bold*"
+
+    async def scenario() -> tuple[Bot, SendMessage]:
+        session = FakeSession()
+        bot = Bot(
+            FAKE_TOKEN, session=session, default=DefaultBotProperties(parse_mode=default_mode)
+        )
+        channel = TelegramChannel(FAKE_TOKEN, TENANT_ID, recording_handler(reply)[0], bot=bot)
+        await channel.handle_update(make_update(text="Narxlar?"))
+        (send,) = session.of(SendMessage)
+        return bot, send
+
+    bot, send = run(scenario())
+    assert wire_fields(bot, send) == {
+        "chat_id": str(CHAT_ID),
+        "text": reply,
+        "link_preview_options": '{"is_disabled": true}',
+    }
+
+
+def test_text_only_note_has_no_link_preview_either() -> None:
+    async def scenario() -> SendMessage:
+        channel, session = make_channel(recording_handler()[0])
+        await channel.handle_update(make_update(**KIND_PAYLOADS["sticker"]))
+        (send,) = session.of(SendMessage)
+        return send
+
+    send = run(scenario())
+    assert send.link_preview_options.is_disabled is True
+    assert send.parse_mode is None
 
 
 def test_default_bot_has_no_parse_mode() -> None:
@@ -216,11 +253,14 @@ def test_typing_is_shown_while_the_handler_runs() -> None:
     assert kinds.index("SendChatAction") < kinds.index("SendMessage")
 
 
-def test_typing_failure_does_not_stop_the_reply(caplog: pytest.LogCaptureFixture) -> None:
+def test_typing_failure_stops_typing_but_not_the_reply(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(tg, "TYPING_INTERVAL_SECONDS", 0.01)
     caplog.set_level(logging.DEBUG)
 
     async def handler(message: Message) -> str:
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.15)  # long enough for many renewals, had typing gone on
         return SECRET_REPLY
 
     async def scenario() -> FakeSession:
@@ -234,7 +274,27 @@ def test_typing_failure_does_not_stop_the_reply(caplog: pytest.LogCaptureFixture
     session = run(scenario())
     assert session.sent_texts(CHAT_ID) == [SECRET_REPLY]
     assert len(session.of(SendChatAction)) == 1  # it stopped trying after the failure
+    assert "typing action failed with TelegramNetworkError" in caplog.text
     assert_logs_private(caplog)
+
+
+def test_typing_is_renewed_while_the_handler_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tg, "TYPING_INTERVAL_SECONDS", 0.01)
+
+    async def handler(message: Message) -> str:
+        await asyncio.sleep(0.15)
+        return "Tayyor"
+
+    async def scenario() -> tuple[int, int]:
+        channel, session = make_channel(handler)
+        await channel.handle_update(make_update(text="Salom"))
+        actions = len(session.of(SendChatAction))
+        await asyncio.sleep(0.05)  # and it stops once the reply is ready
+        return actions, len(session.of(SendChatAction))
+
+    during, after = run(scenario())
+    assert during >= 3
+    assert after == during
 
 
 # --- unsupported kinds and ignored updates ------------------------------------------------
@@ -306,22 +366,38 @@ def test_service_messages_get_no_reply(kind: str) -> None:
     assert session.calls == []
 
 
-def test_album_gets_one_answer_and_no_notes() -> None:
+@pytest.mark.parametrize("first", ["photo", "video"])
+def test_album_gets_one_answer_and_no_notes(first: str) -> None:
     handler, received = recording_handler("Ha, ikkalasi ham bor")
 
     async def scenario() -> FakeSession:
         channel, session = make_channel(handler)
-        photo = KIND_PAYLOADS["photo"]
-        for index, caption in enumerate(["Shular bormi?", None, None], start=1):
+        items = [(first, "Shular bormi?"), ("photo", None), ("video", None)]
+        for index, (kind, caption) in enumerate(items, start=1):
             extra = {"caption": caption} if caption else {}
             await channel.process_update(
-                make_update(message_id=index, media_group_id="album-7", **photo, **extra)
+                make_update(
+                    message_id=index, media_group_id="album-7", **KIND_PAYLOADS[kind], **extra
+                )
             )
         return session
 
     session = run(scenario())
     assert [m.text for m in received] == ["Shular bormi?"]
     assert session.sent_texts(CHAT_ID) == ["Ha, ikkalasi ham bor"]
+
+
+def test_captioned_video_question_reaches_the_handler() -> None:
+    handler, received = recording_handler("Narxi 90 000 so'm")
+
+    async def scenario() -> FakeSession:
+        channel, session = make_channel(handler)
+        await channel.process_update(make_update(caption="Narxi qancha?", **KIND_PAYLOADS["video"]))
+        return session
+
+    session = run(scenario())
+    assert [m.text for m in received] == ["Narxi qancha?"]
+    assert session.sent_texts(CHAT_ID) == ["Narxi 90 000 so'm"]
 
 
 def test_unsupported_kind_in_a_group_is_ignored() -> None:
@@ -370,20 +446,44 @@ def test_retry_after_twice_drops_the_reply(caplog: pytest.LogCaptureFixture) -> 
     assert_logs_private(caplog)
 
 
-def test_retry_after_wait_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tg, "RETRY_AFTER_CAP_SECONDS", 0.05)
+def test_retry_after_over_the_cap_drops_the_reply_at_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
 
     async def scenario() -> tuple[FakeSession, bool]:
         channel, session = make_channel(recording_handler()[0])
-        session.fail_with[SendMessage] = [retry_after(3600)]
+        session.fail_with[SendMessage] = [retry_after(31)]  # default cap is 30 s
+        ok = await asyncio.wait_for(channel.send_text(CHAT_ID, SECRET_REPLY), timeout=5)
+        return session, ok
+
+    started = time.monotonic()
+    session, ok = run(scenario())
+    assert ok is False
+    assert time.monotonic() - started < 1  # no waiting at all
+    assert len(session.of(SendMessage)) == 1  # and no retry
+    assert "over the 30 s cap" in caplog.text
+    assert_logs_private(caplog)
+
+
+@pytest.mark.parametrize("wait", [0.2, 0.25], ids=["below_cap", "at_cap"])
+def test_retry_after_within_the_cap_waits_the_full_time(
+    monkeypatch: pytest.MonkeyPatch, wait: float
+) -> None:
+    monkeypatch.setattr(tg, "RETRY_AFTER_CAP_SECONDS", 0.25)
+
+    async def scenario() -> tuple[FakeSession, bool]:
+        channel, session = make_channel(recording_handler()[0])
+        # Telegram sends whole seconds; fractions keep this test fast.
+        session.fail_with[SendMessage] = [retry_after(wait)]
         ok = await asyncio.wait_for(channel.send_text(CHAT_ID, "Javob"), timeout=5)
         return session, ok
 
     started = time.monotonic()
     session, ok = run(scenario())
     assert ok is True
-    assert time.monotonic() - started < 2
-    assert len(session.of(SendMessage)) == 2
+    assert time.monotonic() - started >= wait
+    assert session.sent_texts(CHAT_ID) == ["Javob", "Javob"]  # failed try, then the retry
 
 
 def test_default_retry_cap_is_30_seconds() -> None:
@@ -419,6 +519,71 @@ def test_send_errors_are_logged_and_dropped(error, caplog: pytest.LogCaptureFixt
     assert len(session.of(SendMessage)) == 1  # no retry
     assert unlocked
     assert f"tenant {TENANT_ID}" in caplog.text
+    assert_logs_private(caplog)
+
+
+def test_other_telegram_errors_get_their_own_log_line(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+
+    async def scenario() -> bool:
+        channel, session = make_channel(recording_handler()[0])
+        session.fail_with[SendMessage] = [
+            lambda m: TelegramServerError(method=m, message="Internal Server Error")
+        ]
+        return await channel.send_text(CHAT_ID, SECRET_REPLY)
+
+    assert run(scenario()) is False
+    assert "Telegram API error TelegramServerError while sending a reply" in caplog.text
+
+
+def decode_error(method) -> ClientDecodeError:
+    """What aiogram raises when Telegram's answer does not fit its model. Its text holds
+    the raw answer: here the customer's name, username, chat id and our reply."""
+    chat = {"id": CHAT_ID, "first_name": SECRET_NAME, "username": SECRET_USERNAME}
+    raw_answer = json.dumps({"ok": True, "result": {"chat": chat, "text": SECRET_REPLY}})
+    return ClientDecodeError("Failed to deserialize object", ValueError("bad"), raw_answer)
+
+
+def test_decode_error_is_dropped_without_leaking(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    assert SECRET_NAME in str(decode_error(None))  # the error text really is private
+
+    async def scenario() -> FakeSession:
+        channel, session = make_channel(recording_handler(SECRET_REPLY)[0])
+        session.fail_with[SendMessage] = [decode_error]
+        await channel.handle_update(make_update(text=SECRET_TEXT))  # must not raise
+        return session
+
+    session = run(scenario())
+    assert len(session.of(SendMessage)) == 1
+    assert "ClientDecodeError" in caplog.text
+    assert_logs_private(caplog)
+
+
+def test_send_text_returns_false_on_decode_error(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+
+    async def scenario() -> bool:
+        channel, session = make_channel(recording_handler()[0])
+        session.fail_with[SendMessage] = [decode_error]
+        return await channel.send_text(CHAT_ID, SECRET_REPLY)  # must not raise
+
+    assert run(scenario()) is False
+    assert "aiogram error ClientDecodeError" in caplog.text
+    assert_logs_private(caplog)
+
+
+def test_handle_update_never_raises(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+
+    async def scenario() -> FakeSession:
+        channel, session = make_channel(recording_handler(SECRET_REPLY)[0])
+        session.fail_with[SendMessage] = [RuntimeError(f"{SECRET_NAME} {SECRET_REPLY}")]
+        await channel.handle_update(make_update(text=SECRET_TEXT))
+        return session
+
+    run(scenario())
+    assert "RuntimeError" in caplog.text
     assert_logs_private(caplog)
 
 
@@ -606,6 +771,108 @@ def test_different_chats_are_not_serialized() -> None:
     assert session.sent_texts() == [f"javob {OTHER_CHAT_ID}", f"javob {CHAT_ID}"]
 
 
+# --- backpressure -------------------------------------------------------------------------
+
+
+def test_default_backpressure_limits() -> None:
+    assert tg.MAX_CONCURRENT_HANDLERS == 16
+    assert tg.MAX_PENDING_PER_CHAT == 10
+
+
+def test_handler_calls_are_capped_across_chats_and_bots(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tg, "MAX_CONCURRENT_HANDLERS", 2)
+    active = 0
+    peak = 0
+
+    async def handler(message: Message) -> str:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        return "javob"
+
+    async def scenario() -> list[FakeSession]:
+        # Two tenants' bots share the process-wide cap.
+        bots = [make_channel(handler), make_channel(handler)]
+        await asyncio.gather(
+            *(
+                channel.process_update(make_update(text="Salom", chat_id=CHAT_ID + index))
+                for channel, _ in bots
+                for index in range(3)
+            )
+        )
+        return [session for _, session in bots]
+
+    sessions = run(scenario())
+    assert peak == 2
+    assert sum(len(session.sent_texts()) for session in sessions) == 6  # all answered
+
+
+def test_handler_timeout_starts_once_it_has_a_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tg, "MAX_CONCURRENT_HANDLERS", 1)
+    monkeypatch.setattr(tg, "HANDLER_TIMEOUT_SECONDS", 0.15)
+
+    async def handler(message: Message) -> str:
+        await asyncio.sleep(0.1)  # under the timeout, but two in a row are over it
+        return "javob"
+
+    async def scenario() -> FakeSession:
+        channel, session = make_channel(handler)
+        await asyncio.gather(
+            channel.process_update(make_update(text="a", chat_id=CHAT_ID)),
+            channel.process_update(make_update(text="b", chat_id=OTHER_CHAT_ID)),
+        )
+        return session
+
+    session = run(scenario())
+    assert len(session.sent_texts()) == 2  # the second one's wait for a slot did not count
+
+
+def test_flooding_chat_keeps_only_the_first_ten(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    answered: list[str] = []
+
+    async def scenario() -> tuple[FakeSession, int]:
+        release = asyncio.Event()
+
+        async def handler(message: Message) -> str:
+            await release.wait()  # the first message holds the chat until all have arrived
+            answered.append(message.text)
+            return "javob"
+
+        channel, session = make_channel(handler)
+        tasks = [
+            asyncio.create_task(
+                channel.process_update(make_update(text=f"{SECRET_TEXT} #{n}", message_id=n))
+            )
+            for n in range(1, 14)
+        ]
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.gather(*tasks)
+        return session, len(channel._chat_locks)
+
+    session, locks_left = run(scenario())
+    assert answered == [f"{SECRET_TEXT} #{n}" for n in range(1, 11)]
+    assert len(session.sent_texts(CHAT_ID)) == 10
+    assert caplog.text.count("a new one was dropped") == 3
+    assert locks_left == 0
+    assert_logs_private(caplog)
+
+
+def test_cap_frees_up_once_the_queue_drains() -> None:
+    handler, received = recording_handler()
+
+    async def scenario() -> None:
+        channel, _ = make_channel(handler)
+        for n in range(1, 13):  # one after another: never more than one queued
+            await channel.process_update(make_update(text=f"xabar {n}", message_id=n))
+
+    run(scenario())
+    assert len(received) == 12
+
+
 # --- construction -------------------------------------------------------------------------
 
 
@@ -684,6 +951,56 @@ def test_split_parts_never_exceed_the_limit() -> None:
     parts = split_text(text)
     assert all(0 < len(p.encode("utf-16-le")) // 2 <= TELEGRAM_TEXT_LIMIT for p in parts)
     assert squash("".join(parts)) == squash(text)
+
+
+FAMILY = "\U0001f468\u200d\U0001f469\u200d\U0001f467"  # man, woman, girl joined by ZWJ
+THUMBS_UP_MEDIUM = "\U0001f44d\U0001f3fd"  # with a skin tone
+FLAG_UZ = "\U0001f1fa\U0001f1ff"  # two regional indicator letters
+KEYCAP_ONE = "1\ufe0f\u20e3"
+
+
+@pytest.mark.parametrize(
+    ("text", "limit", "expected"),
+    [
+        ("ab" + FAMILY + "cd", 8, ["ab", FAMILY, "cd"]),
+        ("abc" + THUMBS_UP_MEDIUM, 5, ["abc", THUMBS_UP_MEDIUM]),
+        ("abcde\u0301", 5, ["abcd", "e\u0301"]),  # e with a combining acute accent
+        ("a" + FLAG_UZ * 2, 7, ["a" + FLAG_UZ, FLAG_UZ]),
+        (KEYCAP_ONE * 3, 4, [KEYCAP_ONE] * 3),
+        ("ab" + chr(0xD83D) + chr(0xDE00) + "cd", 3, ["ab", chr(0xD83D) + chr(0xDE00) + "c", "d"]),
+    ],
+    ids=["zwj_family", "skin_tone", "combining_accent", "flags", "keycaps", "surrogate_pair"],
+)
+def test_split_never_cuts_inside_a_character_sequence(
+    text: str, limit: int, expected: list[str]
+) -> None:
+    assert split_text(text, limit=limit) == expected
+
+
+def test_split_cuts_a_sequence_longer_than_a_part() -> None:
+    # It cannot fit anywhere, so it is cut rather than looping forever.
+    parts = split_text(FAMILY * 2, limit=6)
+    assert "".join(parts) == FAMILY * 2
+    assert all(len(p.encode("utf-16-le")) // 2 <= 6 for p in parts)
+
+
+def test_reply_is_capped_at_max_parts(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    paragraph = "Bu juda uzun javob. " * 200  # about 4000 characters
+    long_reply = "\n\n".join(f"{n}-qism. {paragraph}" for n in range(1, 13))
+    assert len(split_text(long_reply)) == 12
+
+    async def scenario() -> FakeSession:
+        channel, session = make_channel(recording_handler(long_reply)[0])
+        await channel.handle_update(make_update(text="Hammasini ayting"))
+        return session
+
+    session = run(scenario())
+    parts = session.sent_texts(CHAT_ID)
+    assert tg.MAX_PARTS == 10
+    assert len(parts) == 10
+    assert parts[0].startswith("1-qism.") and parts[-1].startswith("10-qism.")
+    assert "a reply needs 12 messages; only the first 10 are sent" in caplog.text
 
 
 def test_split_rejects_tiny_limit() -> None:

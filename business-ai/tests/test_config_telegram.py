@@ -5,10 +5,16 @@ import pathlib
 
 import pytest
 
-from suniylash_ai.config import ConfigError, Settings, load_settings, read_env_file
+from suniylash_ai.config import (
+    ConfigError,
+    Settings,
+    is_public_base_url,
+    load_settings,
+    read_env_file,
+)
 
 # Built at runtime so secret scanners do not flag it.
-FAKE_SECRET = "fake" + "-webhook_" + "Secret0123"
+FAKE_SECRET = "fake" + "-webhook_" + "Secret0123" + "456789abcdef"  # 35 chars
 FAKE_TOKEN = "123456:FAKE-telegram-token-xyz"
 
 
@@ -47,7 +53,7 @@ def test_unset_webhook_secret_repr_as_none() -> None:
     assert "telegram_webhook_secret=None" in repr(load_settings({}))
 
 
-@pytest.mark.parametrize("secret", ["a", "A" * 256, "abc_DEF-123", "-_-"])
+@pytest.mark.parametrize("secret", ["a" * 32, "A" * 256, "abc_DEF-123" * 3, "-_-" * 11])
 def test_webhook_secret_allowed_formats(secret: str) -> None:
     assert load_settings({"TELEGRAM_WEBHOOK_SECRET": secret}).telegram_webhook_secret == secret
 
@@ -56,6 +62,10 @@ def test_webhook_secret_allowed_formats(secret: str) -> None:
     "secret",
     [
         "A" * 257,
+        "Qz7_short",  # too short; distinctive so the no-leak check is meaningful
+        "a" * 31,  # shorter than MIN_WEBHOOK_SECRET_LENGTH
+        "abc_DEF-123",
+        "-_-",
         "has space",
         "dot.not.allowed",
         "plus+sign",
@@ -104,6 +114,10 @@ def test_telegram_mode_invalid_raises(value: str) -> None:
         "https://bot.example.com",
         "https://bot.example.com/",
         "https://bot.example.com:8443",
+        "https://bot.example.com:443",
+        "https://bot.example.com:80",
+        "https://bot.example.com:88/",
+        "https://[2001:db8::1]:8443",
         "https://example.com/suniylash",
         "HTTPS://bot.example.com",
     ],
@@ -122,9 +136,23 @@ def test_public_base_url_accepted(url: str) -> None:
         "ftp://bot.example.com",
         "https://bot.example.com/?x=1",
         "https://bot.example.com/#top",
+        "https://bot.example.com/?",
+        "https://bot.example.com/#",
+        "https://bot.example.com?",
         "https://user@bot.example.com",
+        "https://:pw@bot.example.com",
         "https://bot.example.com:99999",
         "https://bot.example.com:port",
+        "https://bot.example.com:22",
+        "https://bot.example.com:8080",
+        "https://bot.example.com:0443",
+        "https://bot.example.com:",
+        "https://bot.example.com/a b",
+        "https://bot.example.com/a\tb",
+        "https://bot.example.com/\x00",
+        "https://bot.example.com/\x7f",
+        "https://bot.example.com/\u200b",
+        "https://bot.example.com/\u00a0x",
     ],
 )
 def test_public_base_url_rejected(url: str) -> None:
@@ -194,3 +222,13 @@ def test_env_example_lists_the_telegram_settings_and_loads() -> None:
     assert settings.telegram_mode == "polling"
     assert settings.telegram_webhook_secret is None  # no usable sample secret
     assert settings.public_base_url is None
+
+
+def test_public_base_url_rule_is_shared_with_the_webhook_url() -> None:
+    from suniylash_ai.channels.telegram import webhook_url
+
+    for bad in ("https://bot.example.com:22", "https://bot.example.com/?", "https://x.uz/a b"):
+        assert not is_public_base_url(bad)
+        with pytest.raises(ValueError):
+            webhook_url(bad, "shop-a")
+    assert is_public_base_url("https://bot.example.com:8443")

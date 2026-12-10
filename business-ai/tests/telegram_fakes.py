@@ -42,6 +42,11 @@ KIND_PAYLOADS: dict[str, dict[str, Any]] = {
     "document": {"document": {**_FILE, "file_name": "price-list.pdf"}},
     "video": {"video": {**_FILE, "width": 640, "height": 360, "duration": 4}},
     "audio": {"audio": {**_FILE, "duration": 30}},
+    # Telegram sends a GIF with both fields set.
+    "animation": {
+        "animation": {**_FILE, "width": 320, "height": 240, "duration": 2},
+        "document": {**_FILE, "file_name": "clip.mp4"},
+    },
 }
 # Service messages a private chat can produce; the bot must stay silent on them.
 SERVICE_PAYLOADS: dict[str, dict[str, Any]] = {
@@ -173,6 +178,18 @@ def bot_info() -> BotFullInfo:
     return BotFullInfo.model_validate(
         {**flags, "id": 123456, "is_bot": True, "first_name": "Test bot", "username": "test_bot"}
     )
+
+
+def wire_fields(bot: Bot, method: TelegramMethod[Any]) -> dict[str, Any]:
+    """The form fields aiogram's HTTP session would send for ``method``: the same steps
+    as AiohttpSession.build_form_data, through BaseSession.prepare_value."""
+    files: dict[str, Any] = {}
+    fields: dict[str, Any] = {}
+    for key, value in method.model_dump(warnings=False).items():
+        prepared = bot.session.prepare_value(value, bot=bot, files=files)
+        if prepared:
+            fields[key] = prepared
+    return fields
 
 
 def make_bot(session: FakeSession | None = None) -> Bot:
