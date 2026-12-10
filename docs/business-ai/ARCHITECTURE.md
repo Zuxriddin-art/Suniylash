@@ -39,7 +39,7 @@ business-ai/
   src/suniylash_ai/
     config.py
     channels/{base,telegram,instagram,web_widget}.py
-    core/{message,router,agent,prompts,tools,language}.py
+    core/{message,router,agent,prompts,tools,language,llm}.py
     integrations/{base,amocrm,bitrix24,onec,google_sheets,payme,click}.py
     storage/{models,db,repo}.py
     admin/{api,panel}.py

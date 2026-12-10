@@ -13,6 +13,21 @@ Each run appends one entry at the top, newest first:
 
 ---
 
+## 2026-12-10 18:30 UTC — B5 Telegram channel
+- Did: `channels/telegram.py` with aiogram 3.34: maps private Telegram messages (text and captions) to `Message`; polling mode for local tests; webhook mode (FastAPI) that checks a per-bot secret (HMAC of a 32+ char master secret) before anything else. Replies are plain text with link previews off, split at Telegram's limit, answered in order per chat, with rate-limit handling and backpressure (16 handlers at once, 10 queued per chat). No customer text, names or tokens in logs. Echo CLI for the founder's own test until B7.
+- PR: pending (stacked on #5; B4 merged into this branch so they merge cleanly in order)
+- Tests: passed locally on Python 3.12.3 and 3.13.18 with B4 merged in — ruff clean, pytest 1269 passed (no deprecation warnings), evals 2 passed. qa-security first returned FAIL (one rare send error could log customer names and reply text); fixed with all 6 should-fix items and the nits; 99 of 99 code mutants are now caught. No real Telegram API call was made.
+- Blocked / needs founder: merge #5, then this. The founder created a test bot; its token goes only in `business-ai/.env` on the founder's machine. For webhook mode later: a server with HTTPS and `TELEGRAM_WEBHOOK_SECRET`.
+- Next: B6 tools (`search_catalog`, `create_order`), then B7 wires the assistant into Telegram for a live demo (needs an Anthropic API key).
+
+## 2026-12-10 15:30 UTC — B4 Claude agent loop
+- Founder merged #4 (B3 done). B5 (Telegram) is being built in parallel in a separate worktree, at the founder's request.
+- Did: `core/llm.py` (Claude client behind a small interface + deterministic fake), `core/prompts.py` (versioned system prompt v2, per-turn note, fallback texts in uz-Latin/uz-Cyrillic/ru/en), `core/tools.py` (tool registry, strict schemas, tenant-bound `TenantScope`, built-in `handoff_to_human`), `core/agent.py` (`Assistant`: the conversation loop). Messages API with our own tool loop, `claude-sonnet-5-5`, effort `low` (`SUNIYLASH_EFFORT`), prompt caching on tools+system and the conversation, 90 s turn deadline. Any failure, refusal or step limit sends a fallback text in the customer's language and hands the chat to a human.
+- PR: https://github.com/Zuxriddin-art/Suniylash/pull/5
+- Tests: passed locally on Python 3.12.3 and 3.13.18 — ruff clean, pytest 937 passed, evals 2 passed. qa-security first returned FAIL (a failure after storing a message lost it; no test pinned which tenant a tool ran for) plus 16 smaller items; all fixed, and QA's surviving mutants now fail. No live Claude API call was made (no key, and agents do not spend money): caching hits and real model behaviour are unverified.
+- Blocked / needs founder: nothing to merge it. An Anthropic API key is needed for the first live run (B7) and for live evals (B8).
+- Next: B5 PR (stacked on this one), then B6 tools. Open question for B8: whether Sonnet 5.5 always calls `handoff_to_human` when it promises a manager.
+
 ## 2026-12-10 11:40 UTC — B3 Language detection
 - Founder merged #1, #2, #3 (B1, B2 now done). CI and the Pages deploy on `main` passed.
 - Did: `core/language.py`: rule-based, offline detector for uz-Latin, uz-Cyrillic, ru, en and mixed Uzbek–Russian, including Russian typed in Latin letters. It returns the language, a confidence and the language to reply in. `previous_reply` keeps a conversation's language on short messages ("ok", 👍) and never raises; a single "thanks"/"Rahmat" does not flip the reply language. Hardened against zero-width characters, combining marks, Latin/Cyrillic look-alikes and huge pastes (9.6 MB in 30 ms).

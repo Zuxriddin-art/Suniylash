@@ -7,13 +7,14 @@ with the ORM only; no SQL text is assembled from input.
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -46,6 +47,23 @@ _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 
 class NotFound(LookupError):
     """The row does not exist, or does not belong to the given tenant."""
+
+
+@dataclass(frozen=True)
+class Tenant:
+    id: int
+    slug: str
+    name: str
+    settings: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class StoredMessage:
+    """Result of :meth:`Repository.store_message`."""
+
+    id: int
+    conversation_id: int
+    created: bool  # False when the message was already stored (same external_message_id)
 
 
 @dataclass(frozen=True)
@@ -127,6 +145,20 @@ def _to_conversation(row: ConversationRow) -> Conversation:
     )
 
 
+def _to_message(row: MessageRow, conv: ConversationRow) -> Message:
+    return Message(
+        tenant_id=row.tenant_id,
+        channel=Channel(conv.channel),
+        external_user_id=conv.external_user_id,
+        role=Role(row.role),
+        text=row.text,
+        language=row.language,
+        external_message_id=row.external_message_id,
+        meta=dict(row.meta or {}),
+        created_at=as_utc(row.created_at),
+    )
+
+
 def _validate_items(items: Sequence[Mapping[str, Any]]) -> list[OrderItem]:
     if isinstance(items, str | bytes) or not isinstance(items, Sequence) or not items:
         raise ValueError("an order needs at least one item")
@@ -179,6 +211,20 @@ class Repository:
     def get_tenant_id(self, slug: str) -> int | None:
         with self._session_factory() as session:
             return session.scalar(select(TenantRow.id).where(TenantRow.slug == slug))
+
+    def get_tenant(self, tenant_id: int) -> Tenant:
+        """The tenant with a copy of its settings; raises NotFound if it does not exist."""
+        require_id("tenant_id", tenant_id)
+        with self._session_factory() as session:
+            row = session.get(TenantRow, tenant_id)
+            if row is None:
+                raise NotFound(f"tenant {tenant_id} not found")
+            return Tenant(
+                id=row.id,
+                slug=row.slug,
+                name=row.name,
+                settings=copy.deepcopy(dict(row.settings or {})),
+            )
 
     # --- conversations ---------------------------------------------------------------
 
@@ -246,7 +292,15 @@ class Repository:
         resolve to one conversation), then the message is inserted and the
         conversation's ``updated_at`` bumped together. If the second step fails, the
         conversation may exist with no new message, but no partial message is stored.
+
+        :meth:`store_message` does the same and also says whether a row was inserted.
         """
+        return self.store_message(message).id
+
+    def store_message(self, message: Message) -> StoredMessage:
+        """Store ``message`` like :meth:`add_message`; also return its conversation id and
+        ``created``, which is False when the same ``external_message_id`` was already
+        stored in that conversation (a channel retry) and nothing was inserted."""
         if not isinstance(message, Message):
             raise TypeError("message must be a Message")
         require_id("tenant_id", message.tenant_id)
@@ -254,7 +308,7 @@ class Repository:
             message.tenant_id, message.channel, message.external_user_id
         )
         try:
-            return self._insert_message(message, conversation.id)
+            message_id, created = self._insert_message(message, conversation.id)
         except IntegrityError:
             # A concurrent duplicate webhook won the race on the unique index.
             if message.external_message_id is None:
@@ -265,9 +319,10 @@ class Repository:
                 )
             if existing is None:
                 raise
-            return existing
+            return StoredMessage(existing, conversation.id, created=False)
+        return StoredMessage(message_id, conversation.id, created=created)
 
-    def _insert_message(self, message: Message, conversation_id: int) -> int:
+    def _insert_message(self, message: Message, conversation_id: int) -> tuple[int, bool]:
         with self._session_factory() as session, session.begin():
             conv_row = self._load_conversation(session, message.tenant_id, conversation_id)
             if message.external_message_id is not None:
@@ -275,7 +330,7 @@ class Repository:
                     session, message.tenant_id, conversation_id, message.external_message_id
                 )
                 if existing is not None:
-                    return existing
+                    return existing, False
             row = MessageRow(
                 tenant_id=message.tenant_id,
                 conversation_id=conversation_id,
@@ -289,7 +344,7 @@ class Repository:
             session.add(row)
             conv_row.updated_at = utc_now()
             session.flush()
-            return row.id
+            return row.id, True
 
     def list_messages(self, tenant_id: int, conversation_id: int, limit: int = 50) -> list[Message]:
         """The last ``limit`` messages, oldest first. Empty for another tenant's conversation."""
@@ -328,6 +383,52 @@ class Repository:
                 )
                 for row in reversed(rows)
             ]
+
+    def count_messages(self, tenant_id: int, conversation_id: int) -> int:
+        """How many messages the conversation holds; 0 for another tenant's conversation."""
+        require_id("tenant_id", tenant_id)
+        require_id("conversation_id", conversation_id)
+        with self._session_factory() as session:
+            count = session.scalar(
+                select(func.count())
+                .select_from(MessageRow)
+                .where(
+                    MessageRow.tenant_id == tenant_id,
+                    MessageRow.conversation_id == conversation_id,
+                )
+            )
+            return int(count or 0)
+
+    def history(self, tenant_id: int, conversation_id: int, limit: int = 50) -> list[Message]:
+        """The last ``limit`` messages in the order they were stored (row id), oldest first.
+
+        Unlike :meth:`list_messages`, which sorts by ``created_at`` (set by each channel's
+        clock), this is the order the messages were processed in, so a conversation
+        replayed from it only ever grows at the end. Empty for another tenant's
+        conversation.
+        """
+        require_id("tenant_id", tenant_id)
+        require_id("conversation_id", conversation_id)
+        _check_limit(limit)
+        with self._session_factory() as session:
+            conv = session.scalar(
+                select(ConversationRow).where(
+                    ConversationRow.id == conversation_id,
+                    ConversationRow.tenant_id == tenant_id,
+                )
+            )
+            if conv is None:
+                return []
+            rows = session.scalars(
+                select(MessageRow)
+                .where(
+                    MessageRow.tenant_id == tenant_id,
+                    MessageRow.conversation_id == conversation_id,
+                )
+                .order_by(MessageRow.id.desc())
+                .limit(limit)
+            ).all()
+            return [_to_message(row, conv) for row in reversed(rows)]
 
     # --- orders ----------------------------------------------------------------------
 

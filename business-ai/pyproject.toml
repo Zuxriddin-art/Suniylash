@@ -9,16 +9,17 @@ description = "Suniylash Business: AI assistants for companies in Uzbekistan."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "sqlalchemy==2.0.59",
     "aiogram==3.34.0",
+    "anthropic==2.19.0",
     "fastapi==0.166.0",
+    "sqlalchemy==2.0.59",
     "uvicorn==0.56.0",
 ]
 
 [project.optional-dependencies]
 # Pinned so a new release cannot change lint/format rules and break CI unannounced.
-# httpx2 is the HTTP client Starlette's TestClient (FastAPI's TestClient) uses.
-dev = ["pytest==9.2.0", "ruff==0.17.6", "httpx2==2.18.1"]
+# httpx2: the tests import it (Claude SDK mock transport) and Starlette's TestClient uses it.
+dev = ["httpx2==2.18.1", "pytest==9.2.0", "ruff==0.17.6"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

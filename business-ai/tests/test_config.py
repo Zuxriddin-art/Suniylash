@@ -5,7 +5,14 @@ import pathlib
 
 import pytest
 
-from suniylash_ai.config import ConfigError, Settings, load_settings, read_env_file, redact_url
+from suniylash_ai.config import (
+    ENV_VARS,
+    ConfigError,
+    Settings,
+    load_settings,
+    read_env_file,
+    redact_url,
+)
 
 FAKE_KEY = "sk-ant-test-FAKE-0123456789abcdef"
 FAKE_TOKEN = "123456:FAKE-telegram-token-xyz"
@@ -19,6 +26,7 @@ ALL_VARS = (
     "DATABASE_URL",
     "SUNIYLASH_DEFAULT_MODEL",
     "SUNIYLASH_ROUTER_MODEL",
+    "SUNIYLASH_EFFORT",
     "DEMO_MODE",
     "LOG_LEVEL",
     "TELEGRAM_WEBHOOK_SECRET",
@@ -34,6 +42,7 @@ def full_env() -> dict[str, str]:
         "DATABASE_URL": FAKE_DB_URL,
         "SUNIYLASH_DEFAULT_MODEL": "model-a",
         "SUNIYLASH_ROUTER_MODEL": "model-b",
+        "SUNIYLASH_EFFORT": "HIGH",
         "DEMO_MODE": "true",
         "LOG_LEVEL": "debug",
     }
@@ -46,6 +55,7 @@ def test_defaults_with_empty_env() -> None:
     assert s.database_url == "sqlite:///./suniylash.db"
     assert s.default_model == "claude-sonnet-5-5"
     assert s.router_model == "claude-haiku-5-5"
+    assert s.effort == "low"
     assert s.demo_mode is False
     assert s.log_level == "INFO"
     assert s == Settings()
@@ -58,6 +68,7 @@ def test_all_values_read() -> None:
     assert s.database_url == FAKE_DB_URL
     assert s.default_model == "model-a"
     assert s.router_model == "model-b"
+    assert s.effort == "high"
     assert s.demo_mode is True
     assert s.log_level == "DEBUG"
 
@@ -75,6 +86,7 @@ def test_blank_non_secret_strings_use_defaults() -> None:
             "DATABASE_URL": " ",
             "SUNIYLASH_DEFAULT_MODEL": "",
             "SUNIYLASH_ROUTER_MODEL": "  ",
+            "SUNIYLASH_EFFORT": " ",
             "LOG_LEVEL": "",
         }
     )
@@ -296,3 +308,30 @@ def test_bad_env_file_line_does_not_leak(tmp_path: pathlib.Path) -> None:
         read_env_file(env_file)
     assert "line 2" in str(exc.value)
     assert FAKE_KEY not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("low", "low"),
+        ("Medium", "medium"),
+        ("HIGH", "high"),
+        (" xhigh ", "xhigh"),
+        ("Max", "max"),
+    ],
+)
+def test_effort_case_insensitive(value: str, expected: str) -> None:
+    assert load_settings({"SUNIYLASH_EFFORT": value}).effort == expected
+
+
+@pytest.mark.parametrize("value", ["minimal", "none", "hi", "x-high", "3", "low medium"])
+def test_effort_invalid_raises_naming_variable(value: str) -> None:
+    with pytest.raises(ConfigError) as exc:
+        load_settings({"SUNIYLASH_EFFORT": value})
+    assert "SUNIYLASH_EFFORT" in str(exc.value)
+
+
+def test_env_example_lists_every_setting() -> None:
+    example = pathlib.Path(__file__).resolve().parents[1] / ".env.example"
+    keys = set(read_env_file(example))
+    assert keys == set(ENV_VARS.values())
