@@ -101,15 +101,13 @@ _FALLBACK_TEXTS: Mapping[str, Mapping[Language, str]] = MappingProxyType(
                     "Tez orada menejerimiz sizga javob beradi."
                 ),
                 Language.UZ_CYRL: (
-                    "Кечирасиз, техник носозлик юз берди. "
-                    "Тез орада менежеримиз сизга жавоб беради."
+                    "Кечирасиз, техник носозлик юз берди. Тез орада менежеримиз сизга жавоб беради."
                 ),
                 Language.RU: (
                     "Извините, произошёл технический сбой. Скоро вам ответит наш менеджер."
                 ),
                 Language.EN: (
-                    "Sorry, something went wrong on our side. "
-                    "A manager will reply to you shortly."
+                    "Sorry, something went wrong on our side. A manager will reply to you shortly."
                 ),
             }
         ),

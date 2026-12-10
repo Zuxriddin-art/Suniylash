@@ -273,7 +273,7 @@ def test_refusal_category(stop_details: dict[str, Any] | None, expected: str | N
     assert response.text() == ""
 
 
-# --- errors ---------------------------------------------------------------------------------
+# --- errors -------------------------------------------------------------------------------
 
 
 def error_body(error_type: str, error_code: str | None = None) -> dict[str, Any]:
@@ -355,7 +355,7 @@ def test_sdk_retries_are_used() -> None:
     assert len(attempts) == 2
 
 
-# --- credentials ------------------------------------------------------------------------------
+# --- credentials --------------------------------------------------------------------------
 
 CREDENTIAL_VARS = (
     "ANTHROPIC_API_KEY",
@@ -415,7 +415,7 @@ def test_blank_api_key_rejected(blank: str) -> None:
         AnthropicLLMClient(blank)
 
 
-# --- build_params and LLMRequest ---------------------------------------------------------------
+# --- build_params and LLMRequest ----------------------------------------------------------
 
 
 def marked(block: dict[str, Any]) -> dict[str, Any]:
@@ -456,7 +456,7 @@ def test_request_accepts_lists_for_system_and_tools() -> None:
     assert request.tools == TOOLS
 
 
-# --- LLMResponse helpers ----------------------------------------------------------------------
+# --- LLMResponse helpers ------------------------------------------------------------------
 
 
 def test_text_joins_text_blocks_only() -> None:
@@ -483,7 +483,7 @@ def test_tool_uses_are_copies() -> None:
     assert response.content[0]["input"] == {"query": "non"}
 
 
-# --- FakeLLMClient --------------------------------------------------------------------------
+# --- FakeLLMClient ------------------------------------------------------------------------
 
 
 def test_fake_plays_script_in_order_and_records_deep_copies() -> None:
@@ -576,3 +576,43 @@ def test_only_llm_module_imports_anthropic() -> None:
             if stripped.startswith(("import anthropic", "from anthropic")):
                 offenders.append(str(path.relative_to(src)))
     assert offenders == []
+
+
+# --- integration with the tool registry and prompts -----------------------------------------
+
+
+def test_registry_tools_and_system_prompt_reach_the_wire_sorted_and_strict() -> None:
+    from suniylash_ai.core.prompts import BusinessProfile, build_system_blocks
+    from suniylash_ai.core.tools import Tool, ToolRegistry
+
+    def schema(field: str) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {field: {"type": "string"}},
+            "required": [field],
+            "additionalProperties": False,
+        }
+
+    registry = ToolRegistry()
+    for name in ("search_catalog", "book_slot", "create_order"):  # not in name order
+        registry.register(Tool(name, f"Made-up {name}.", schema("query"), lambda i, c: "ok"))
+    enabled = ["search_catalog", "create_order"]
+    profile = BusinessProfile("Demo Shop", "Made-up shop.", "Made-up knowledge.")
+    request = make_request(system=build_system_blocks(profile), tools=registry.definitions(enabled))
+    recorder = Recorder()
+    call(recorder, request)
+    first = recorder.requests[-1].content
+    body = recorder.body
+    assert [tool["name"] for tool in body["tools"]] == ["create_order", "search_catalog"]
+    assert all(tool["strict"] is True for tool in body["tools"])
+    assert body["system"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert all("cache_control" not in block for block in body["system"][:-1])
+    # Rebuilt from scratch, the same tenant setup gives the same request bytes.
+    again = make_request(
+        system=build_system_blocks(
+            BusinessProfile("Demo Shop", "Made-up shop.", "Made-up knowledge.")
+        ),
+        tools=registry.definitions(reversed(enabled)),
+    )
+    call(recorder, again)
+    assert recorder.requests[-1].content == first

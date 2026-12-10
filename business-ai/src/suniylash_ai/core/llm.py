@@ -394,7 +394,9 @@ _fake_ids = itertools.count(1)
 FAKE_MODEL = "fake-model"
 
 
-def _fake_response(content: list[Block], stop_reason: str, category: str | None = None):
+def _fake_response(
+    content: list[Block], stop_reason: str, category: str | None = None
+) -> LLMResponse:
     return LLMResponse(
         content=content,
         stop_reason=stop_reason,
