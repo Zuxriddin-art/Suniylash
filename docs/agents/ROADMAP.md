@@ -17,13 +17,14 @@ Status: `todo` · `in-progress` · `in-review` · `done` · `blocked (reason)`
 | ID | Task | Owner | Depends | Status |
 |---|---|---|---|---|
 | B1 | Scaffold `business-ai/`: pyproject, config from env, `.env.example`, pytest, GitHub Actions CI running tests | qa-security | — | in-review (#2) |
-| B2 | Core `Message`/`Conversation` types and SQLAlchemy storage (tenants, conversations, messages, orders, audit log) with tests | ai-engineer | B1 | todo |
+| B2 | Core `Message`/`Conversation` types and SQLAlchemy storage (tenants, conversations, messages, orders, audit log) with tests | ai-engineer | B1 | in-review (#3) |
 | B3 | Language detection: uz-Latin, uz-Cyrillic, ru, en, mixed; tests with 40+ sample phrases | ai-engineer | B1 | todo |
 | B4 | Claude agent loop with tool use, tenant system prompt, prompt caching, fake LLM client for tests | ai-engineer | B2 | todo |
 | B5 | Telegram channel (aiogram 3): webhook + polling modes, maps updates to `Message` | integrations-engineer | B2 | todo |
 | B6 | Tools: `search_catalog` (from a tenant CSV/Google Sheet), `create_order`, `handoff_to_human` | ai-engineer | B4 | todo |
 | B7 | `DEMO_MODE=1`: one demo store tenant with sample catalog; run the bot end to end with fakes | product-lead | B5, B6 | todo |
 | B8 | Evals: 30 scripted conversations in 4 languages with pass/fail checks; report in CI | qa-security | B6 | todo |
+| B23 | Database migrations with Alembic (initial schema from B2), `init_db` for tests only | qa-security | B2 | todo |
 
 ## Phase 2 — Integrations that sell
 
