@@ -1,6 +1,7 @@
 """Tool framework: definitions the model sees, input checks and safe execution.
 
-The real tools (search_catalog, create_order, handoff_to_human, ...) arrive in B6.
+The business tools (search_catalog, create_order, ...) arrive in B6. One tool is built
+in: :data:`HANDOFF_TOOL` (``handoff_to_human``), which the assistant always enables.
 
 Safety rules, enforced by :meth:`ToolRegistry.execute`:
 
@@ -9,13 +10,18 @@ Safety rules, enforced by :meth:`ToolRegistry.execute`:
 - Input is checked against the tool's schema (required and unknown fields, basic JSON
   types, enums) before the handler runs.
 - ``tenant_id`` and ``conversation_id`` come only from :class:`ToolContext`. A schema
-  may not declare fields with those names, and unknown fields are rejected, so model
-  input can never carry them.
+  may not declare fields with those names at any depth, and unknown fields are
+  rejected, so model input can never carry them.
+- Handlers reach storage only through :class:`TenantScope`, which is bound to the
+  conversation's tenant and never takes a tenant id.
+- Schemas may use only the keywords the input check enforces (no ``anyOf``, ``$ref``,
+  ...), so no part of a schema escapes these checks.
 - A handler exception becomes a generic ``is_error`` result. The audit details keep
   only the exception class name; its message may hold internals.
 
 ``execute`` returns audit details instead of writing them, so the caller stores them
-with ``Repository.log_audit`` together with the tenant and conversation ids.
+with ``Repository.log_audit`` together with the tenant and conversation ids. Strings in
+the audited input are cut to ``AUDIT_MAX_STRING`` characters.
 """
 
 from __future__ import annotations
@@ -30,15 +36,23 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from suniylash_ai.core.message import ConversationStatus
 from suniylash_ai.core.validation import require_id
 
 if TYPE_CHECKING:
-    from suniylash_ai.storage.repo import Repository
+    from suniylash_ai.storage.repo import Order, Repository
 
 # Our naming convention (not an API limit): lowercase snake_case, so a name the model
 # writes in another letter case matches at most one tool.
 TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 RESERVED_FIELDS = frozenset({"tenant_id", "conversation_id"})
+# The schema keywords the input check understands and enforces. Anything else (anyOf,
+# oneOf, allOf, $ref, not, pattern, ...) is refused at registration.
+SCHEMA_KEYWORDS = frozenset(
+    {"type", "description", "properties", "required", "additionalProperties", "items", "enum"}
+)
+AUDIT_ACTOR = "assistant"
+AUDIT_MAX_STRING = 500
 _MAX_SHOWN_NAME = 64
 _MAX_PROBLEMS = 10
 
@@ -53,22 +67,91 @@ _JSON_TYPES: Mapping[str, Callable[[Any], bool]] = {
 }
 
 
+class TenantScope:
+    """What a tool may read or change, bound to one tenant and one conversation.
+
+    It keeps the repository private and none of its methods takes a tenant id, so a
+    tool cannot reach another tenant's data. B6 adds methods as its tools need them.
+    """
+
+    __slots__ = ("_conversation_id", "_repo", "_tenant_id")
+
+    def __init__(self, repo: Repository, tenant_id: int, conversation_id: int) -> None:
+        self._repo = repo
+        self._tenant_id = require_id("tenant_id", tenant_id)
+        self._conversation_id = require_id("conversation_id", conversation_id)
+
+    @property
+    def tenant_id(self) -> int:
+        return self._tenant_id
+
+    @property
+    def conversation_id(self) -> int:
+        return self._conversation_id
+
+    def set_conversation_status(self, status: ConversationStatus | str) -> None:
+        self._repo.set_conversation_status(self._tenant_id, self._conversation_id, status)
+
+    def log_audit(self, action: str, details: Mapping[str, Any] | None = None) -> int:
+        return self._repo.log_audit(
+            self._tenant_id, AUDIT_ACTOR, action, details, conversation_id=self._conversation_id
+        )
+
+    def create_order(
+        self,
+        items: list[Mapping[str, Any]],
+        total_amount: int,
+        *,
+        currency: str = "UZS",
+        customer_name: str | None = None,
+        customer_phone: str | None = None,
+        note: str | None = None,
+    ) -> int:
+        return self._repo.create_order(
+            self._tenant_id,
+            items,
+            total_amount,
+            conversation_id=self._conversation_id,
+            currency=currency,
+            customer_name=customer_name,
+            customer_phone=customer_phone,
+            note=note,
+        )
+
+    def list_orders(self, limit: int = 100) -> list[Order]:
+        """This tenant's latest orders, oldest first."""
+        return self._repo.list_orders(self._tenant_id, limit)
+
+
 @dataclass(frozen=True)
 class ToolContext:
-    """Who a tool call is for. Handlers must scope every query to ``tenant_id``."""
+    """Who a tool call is for, and the :class:`TenantScope` it may use."""
 
     tenant_id: int
     conversation_id: int
-    repo: Repository
+    scope: TenantScope
     now: datetime
 
     def __post_init__(self) -> None:
         require_id("tenant_id", self.tenant_id)
         require_id("conversation_id", self.conversation_id)
+        if not isinstance(self.scope, TenantScope):
+            raise TypeError("scope must be a TenantScope")
+        if (self.scope.tenant_id, self.scope.conversation_id) != (
+            self.tenant_id,
+            self.conversation_id,
+        ):
+            raise ValueError("scope is bound to another tenant or conversation")
         if not isinstance(self.now, datetime):
             raise TypeError("now must be a datetime")
         if self.now.tzinfo is None or self.now.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
+
+    @classmethod
+    def for_conversation(
+        cls, repo: Repository, tenant_id: int, conversation_id: int, now: datetime
+    ) -> ToolContext:
+        return cls(tenant_id, conversation_id, TenantScope(repo, tenant_id, conversation_id), now)
 
 
 @dataclass(frozen=True)
@@ -120,9 +203,19 @@ def _schema_types(schema: Mapping[str, Any], path: str) -> list[str]:
 def _validate_schema(schema: Any, path: str, *, top: bool = False) -> None:
     if not isinstance(schema, Mapping):
         raise ValueError(f"{path} must be an object")
+    unsupported = sorted(str(key) for key in schema if key not in SCHEMA_KEYWORDS)
+    if unsupported:
+        raise ValueError(f"{path}: unsupported schema keywords: {', '.join(unsupported)}")
     types = _schema_types(schema, path)
     if top and types != ["object"]:
         raise ValueError(f"{path}: type must be 'object'")
+    if "description" in schema and not isinstance(schema["description"], str):
+        raise ValueError(f"{path}: description must be a string")
+    object_keys = {"properties", "required", "additionalProperties"} & schema.keys()
+    if object_keys and "object" not in types:
+        raise ValueError(f"{path}: {', '.join(sorted(object_keys))} need type 'object'")
+    if "items" in schema and "array" not in types:
+        raise ValueError(f"{path}: items needs type 'array'")
     if "enum" in schema and (not isinstance(schema["enum"], list) or not schema["enum"]):
         raise ValueError(f"{path}: enum must be a non-empty list")
     if "object" in types:
@@ -218,6 +311,19 @@ def _input_problems(value: Any, schema: Mapping[str, Any]) -> list[str]:
     return problems
 
 
+def _cap_strings(value: Any) -> Any:
+    """A copy of ``value`` with every string (keys too) cut to ``AUDIT_MAX_STRING``."""
+    if isinstance(value, str):
+        if len(value) <= AUDIT_MAX_STRING:
+            return value
+        return value[: AUDIT_MAX_STRING - 3] + "..."
+    if isinstance(value, dict):
+        return {_cap_strings(key): _cap_strings(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_cap_strings(item) for item in value]
+    return value
+
+
 # --- registry ---------------------------------------------------------------------------
 
 
@@ -262,6 +368,10 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return sorted(self._tools)
 
+    def get(self, name: str) -> Tool | None:
+        """The registered tool with exactly this name, or None."""
+        return self._tools.get(name)
+
     def definitions(self, enabled: Iterable[str]) -> tuple[dict[str, Any], ...]:
         """Definitions of the enabled tools, sorted by name, each with ``strict: true``.
 
@@ -299,7 +409,7 @@ class ToolRegistry:
         audit: dict[str, Any] = {
             "tool": resolved,
             "requested_name": _shown_name(name),
-            "input": copy.deepcopy(input) if isinstance(input, dict) else None,
+            "input": _cap_strings(input) if isinstance(input, dict) else None,
         }
 
         def finish(result: ToolResult, status: str, **extra: Any) -> tuple[ToolResult, dict]:
@@ -331,8 +441,63 @@ class ToolRegistry:
         return finish(outcome, "ok")
 
 
+# --- built-in tools -------------------------------------------------------------------
+
+HANDOFF_TOOL_NAME = "handoff_to_human"
+HANDOFF_REASONS = ("customer_asked", "complaint", "unsure", "other")
+
+
+def _handoff(tool_input: dict[str, Any], ctx: ToolContext) -> str:
+    ctx.scope.set_conversation_status(ConversationStatus.HANDOFF)
+    ctx.scope.log_audit(
+        "handoff",
+        {
+            "reason": tool_input["reason"],
+            "note": _cap_strings(tool_input.get("note")),
+            "by": "tool",
+        },
+    )
+    return "Done: a manager now has this conversation. Tell the customer a manager will reply soon."
+
+
+# Always enabled by the assistant, whatever the tenant's settings say.
+HANDOFF_TOOL = Tool(
+    name=HANDOFF_TOOL_NAME,
+    description=(
+        "Hand this conversation to a human manager of the business. Use it when the "
+        "customer asks for a person, when they complain, or when you are unsure or "
+        "cannot find the answer in your tools or knowledge. After calling it, tell the "
+        "customer that a manager will reply soon."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "reason": {
+                "type": "string",
+                "enum": list(HANDOFF_REASONS),
+                "description": "Why a person is needed.",
+            },
+            "note": {
+                "type": "string",
+                "description": "One short line for the manager: what the customer needs.",
+            },
+        },
+        "required": ["reason"],
+        "additionalProperties": False,
+    },
+    handler=_handoff,
+)
+
+
 __all__ = [
+    "AUDIT_ACTOR",
+    "AUDIT_MAX_STRING",
+    "HANDOFF_REASONS",
+    "HANDOFF_TOOL",
+    "HANDOFF_TOOL_NAME",
     "RESERVED_FIELDS",
+    "SCHEMA_KEYWORDS",
+    "TenantScope",
     "Tool",
     "ToolContext",
     "ToolHandler",

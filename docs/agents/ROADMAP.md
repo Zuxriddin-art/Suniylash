@@ -18,12 +18,12 @@ Status: `todo` · `in-progress` · `in-review` · `done` · `blocked (reason)`
 |---|---|---|---|---|
 | B1 | Scaffold `business-ai/`: pyproject, config from env, `.env.example`, pytest, GitHub Actions CI running tests | qa-security | — | done (#2) |
 | B2 | Core `Message`/`Conversation` types and SQLAlchemy storage (tenants, conversations, messages, orders, audit log) with tests | ai-engineer | B1 | done (#3) |
-| B3 | Language detection: uz-Latin, uz-Cyrillic, ru, en, mixed; tests with 40+ sample phrases | ai-engineer | B1 | in-review (#4) |
-| B4 | Claude agent loop with tool use, tenant system prompt, prompt caching, fake LLM client for tests. Reply language from `detect_language` (store each turn's `reply_language`, pass it back as `previous_reply`; when confidence is low, let Claude pick the language from the message) | ai-engineer | B2, B3 | todo |
+| B3 | Language detection: uz-Latin, uz-Cyrillic, ru, en, mixed; tests with 40+ sample phrases | ai-engineer | B1 | done (#4) |
+| B4 | Claude agent loop with tool use, tenant system prompt, prompt caching, fake LLM client for tests. Reply language from `detect_language` (store each turn's `reply_language`, pass it back as `previous_reply`; when confidence is low, let Claude pick the language from the message) | ai-engineer | B2, B3 | in-review (PR pending) |
 | B5 | Telegram channel (aiogram 3): webhook + polling modes, maps updates to `Message` | integrations-engineer | B2 | todo |
-| B6 | Tools: `search_catalog` (from a tenant CSV/Google Sheet), `create_order`, `handoff_to_human` | ai-engineer | B4 | todo |
+| B6 | Tools: `search_catalog` (from a tenant CSV/Google Sheet) and `create_order` on `TenantScope` (`handoff_to_human` is built into B4). `create_order` takes only sku + quantity from the model; prices come from the catalog, never from model input | ai-engineer | B4 | todo |
 | B7 | `DEMO_MODE=1`: one demo store tenant with sample catalog; run the bot end to end with fakes | product-lead | B5, B6 | todo |
-| B8 | Evals: 30 scripted conversations in 4 languages with pass/fail checks; report in CI | qa-security | B6 | todo |
+| B8 | Evals: 30 scripted conversations in 4 languages with pass/fail checks; report in CI. Include: the assistant calls `handoff_to_human` whenever it promises a manager; never quotes a price without `search_catalog`. Needs a live key: run on demand, not on every CI run | qa-security | B6 | todo |
 | B23 | Database migrations with Alembic (initial schema from B2), `init_db` for tests only | qa-security | B2 | todo |
 
 ## Phase 2 — Integrations that sell

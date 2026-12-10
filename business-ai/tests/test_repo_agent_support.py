@@ -155,3 +155,14 @@ def test_history_is_tenant_scoped(repo: Repository, tenant: int) -> None:
     other = repo.create_tenant("other-shop", "Other Shop")
     stored = repo.store_message(msg(tenant, "Salom"))
     assert repo.history(other, stored.conversation_id) == []
+
+
+def test_count_messages(repo: Repository, tenant: int) -> None:
+    other = repo.create_tenant("count-other", "Count Other")
+    stored = repo.store_message(msg(tenant, "bir"))
+    repo.store_message(msg(tenant, "ikki"))
+    repo.store_message(msg(other, "boshqa"))
+    assert repo.count_messages(tenant, stored.conversation_id) == 2
+    assert repo.count_messages(other, stored.conversation_id) == 0
+    with pytest.raises(TypeError):
+        repo.count_messages(tenant, True)  # type: ignore[arg-type]

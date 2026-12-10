@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
-from suniylash_ai.core.tools import Tool, ToolContext, ToolRegistry, ToolResult
+from suniylash_ai.core.message import ConversationStatus
+from suniylash_ai.core.tools import (
+    AUDIT_MAX_STRING,
+    TenantScope,
+    Tool,
+    ToolContext,
+    ToolRegistry,
+    ToolResult,
+)
 from suniylash_ai.storage import Repository
 
 NOW = datetime(2026, 12, 10, 9, 30, tzinfo=UTC)
@@ -64,7 +73,13 @@ def make_tool(name: str = "search_catalog", handler: Any = None, schema: Any = N
 
 @pytest.fixture
 def ctx(repo: Repository) -> ToolContext:
-    return ToolContext(tenant_id=1, conversation_id=7, repo=repo, now=NOW)
+    # A decoy tenant and conversations first, so the real ids are not all 1.
+    decoy = repo.create_tenant("decoy-shop", "Decoy Shop")
+    for user in ("tg-decoy-1", "tg-decoy-2"):
+        repo.get_or_create_conversation(decoy, "telegram", user)
+    tenant_id = repo.create_tenant("demo-shop", "Demo Shop")
+    conversation = repo.get_or_create_conversation(tenant_id, "telegram", "tg-9001")
+    return ToolContext.for_conversation(repo, tenant_id, conversation.id, NOW)
 
 
 def execute(
@@ -430,32 +445,90 @@ def test_handler_with_wrong_return_type_is_an_error(ctx: ToolContext) -> None:
     assert (audit["status"], audit["error"]) == ("error", "TypeError")
 
 
-# --- context ------------------------------------------------------------------------------
+# --- context and tenant scope ----------------------------------------------------------------
 
 
-def test_tenant_and_conversation_come_from_context(repo: Repository) -> None:
+def two_tenants(repo: Repository) -> tuple[int, int, int, int]:
+    """Two tenants with one conversation and some orders each; returns their ids."""
     mine = repo.create_tenant("demo-a", "Demo A")
     other = repo.create_tenant("demo-b", "Demo B")
+    other_conversation = repo.get_or_create_conversation(other, "telegram", "fake-user-b")
+    mine_conversation = repo.get_or_create_conversation(mine, "telegram", "fake-user-a")
     for tenant_id, sku in ((mine, "A-1"), (other, "B-1"), (other, "B-2")):
         repo.create_order(
             tenant_id, [{"sku": sku, "name": "Non", "qty": 1, "unit_price": 5000}], 5000
         )
-    conversation = repo.get_or_create_conversation(mine, "telegram", "fake-user-1")
+    return mine, mine_conversation.id, other, other_conversation.id
+
+
+def test_tenant_and_conversation_come_from_context(repo: Repository) -> None:
+    mine, mine_conversation, other, _ = two_tenants(repo)
 
     def count_orders(tool_input: dict[str, Any], tool_ctx: ToolContext) -> str:
-        orders = tool_ctx.repo.list_orders(tool_ctx.tenant_id)
-        return f"{len(orders)} orders, conversation {tool_ctx.conversation_id}"
+        orders = tool_ctx.scope.list_orders()
+        return f"{len(orders)} orders, tenant {tool_ctx.tenant_id}"
 
     registry = ToolRegistry([make_tool("count_orders", handler=count_orders, schema=EMPTY_SCHEMA)])
-    tool_ctx = ToolContext(mine, conversation.id, repo, NOW)
+    tool_ctx = ToolContext.for_conversation(repo, mine, mine_conversation, NOW)
     result, _ = execute(registry, "count_orders", {}, tool_ctx, ["count_orders"])
-    assert result == ToolResult(f"1 orders, conversation {conversation.id}")
+    assert result == ToolResult(f"1 orders, tenant {mine}")
     # The model cannot point the tool at another tenant.
     result, audit = execute(
         registry, "count_orders", {"tenant_id": other}, tool_ctx, ["count_orders"]
     )
     assert result.is_error is True
     assert audit["problems"] == ["unknown field 'tenant_id'"]
+
+
+def test_tenant_scope_cannot_reach_another_tenant(repo: Repository) -> None:
+    mine, mine_conversation, other, other_conversation = two_tenants(repo)
+    scope = TenantScope(repo, mine, mine_conversation)
+
+    assert [order.items[0].sku for order in scope.list_orders()] == ["A-1"]
+    order_id = scope.create_order(
+        [{"sku": "A-2", "name": "Somsa", "qty": 2, "unit_price": 6000}], 12000
+    )
+    (created,) = [order for order in repo.list_orders(mine) if order.id == order_id]
+    assert (created.tenant_id, created.conversation_id) == (mine, mine_conversation)
+    assert len(repo.list_orders(other)) == 2
+
+    scope.set_conversation_status(ConversationStatus.HANDOFF)
+    assert repo.get_conversation(mine, mine_conversation).status is ConversationStatus.HANDOFF
+    assert repo.get_conversation(other, other_conversation).status is ConversationStatus.OPEN
+
+    scope.log_audit("made_up_action", {"note": "x"})
+    (entry,) = repo.list_audit(mine)
+    assert (entry.tenant_id, entry.conversation_id, entry.action) == (
+        mine,
+        mine_conversation,
+        "made_up_action",
+    )
+    assert repo.list_audit(other) == []
+
+
+def test_tenant_scope_methods_take_no_tenant_id() -> None:
+    public = [name for name in dir(TenantScope) if not name.startswith("_")]
+    assert sorted(public) == [
+        "conversation_id",
+        "create_order",
+        "list_orders",
+        "log_audit",
+        "set_conversation_status",
+        "tenant_id",
+    ]
+    for name in public:
+        member = getattr(TenantScope, name)
+        if callable(member):
+            assert "tenant_id" not in inspect.signature(member).parameters
+            assert "conversation_id" not in inspect.signature(member).parameters
+
+
+def test_tool_context_scope_must_match(repo: Repository) -> None:
+    mine, mine_conversation, other, other_conversation = two_tenants(repo)
+    with pytest.raises(ValueError):
+        ToolContext(mine, mine_conversation, TenantScope(repo, other, other_conversation), NOW)
+    with pytest.raises(TypeError):
+        ToolContext(mine, mine_conversation, repo, NOW)  # type: ignore[arg-type]
 
 
 def test_execute_needs_a_tool_context(repo: Repository) -> None:
@@ -467,12 +540,15 @@ def test_execute_needs_a_tool_context(repo: Repository) -> None:
 
 
 def test_tool_context_validation(repo: Repository) -> None:
+    scope = TenantScope(repo, 1, 7)
     with pytest.raises(TypeError):
-        ToolContext(True, 1, repo, NOW)  # type: ignore[arg-type]
+        ToolContext(True, 7, scope, NOW)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        ToolContext(1, "7", repo, NOW)  # type: ignore[arg-type]
+        ToolContext(1, "7", scope, NOW)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        ToolContext(1, 7, repo, datetime(2026, 12, 10, 9, 30))
+        ToolContext(1, 7, scope, datetime(2026, 12, 10, 9, 30))
+    with pytest.raises(TypeError):
+        TenantScope(repo, True, 7)  # type: ignore[arg-type]
 
 
 def test_tool_result_validation() -> None:
@@ -480,3 +556,73 @@ def test_tool_result_validation() -> None:
         ToolResult(42)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         ToolResult("ok", is_error="no")  # type: ignore[arg-type]
+
+
+# --- schema keywords and audit size ------------------------------------------------------------
+
+
+def nested(schema: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {"order": schema},
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
+OBJECT_WITH_TENANT = {
+    "type": "object",
+    "properties": {"tenant_id": {"type": "integer"}},
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        nested({"anyOf": [OBJECT_WITH_TENANT]}),  # a reserved field hidden under anyOf
+        nested({"oneOf": [{"type": "string"}]}),
+        nested({"allOf": [{"type": "string"}]}),
+        nested({"not": {"type": "string"}}),
+        nested({"$ref": "#/$defs/order"}),
+        {**nested({"type": "string"}), "$defs": {"order": {"type": "string"}}},
+        nested({"type": "string", "pattern": "^[0-9]+$"}),
+        nested({"type": "integer", "minimum": 1}),
+        nested({"type": "string", "const": "x"}),
+        nested({"properties": {"tenant_id": {"type": "integer"}}}),  # no type: object
+        nested({"type": "string", "items": {"type": "string"}}),
+        nested({"type": "array", "items": OBJECT_WITH_TENANT}),  # reserved inside items
+        nested({"type": "array", "items": {"type": "array", "items": OBJECT_WITH_TENANT}}),
+        nested({"type": "string", "description": 5}),
+    ],
+)
+def test_register_rejects_unsupported_keywords_and_hidden_fields(schema: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        ToolRegistry().register(make_tool(schema=schema))
+
+
+def test_audit_input_strings_are_capped(ctx: ToolContext) -> None:
+    spy = Spy()
+    registry = ToolRegistry([make_tool(handler=spy)])
+    long_text = "a" * 600
+    tool_input = {
+        "query": long_text,
+        "tags": ["b" * 700, "short"],
+        "filters": {"max_price": 1.5},
+        "note": None,
+    }
+    _, audit = execute(registry, "search_catalog", tool_input, ctx, ["search_catalog"])
+    assert spy.calls[0][0]["query"] == long_text  # the handler gets the full input
+    logged = audit["input"]
+    assert len(logged["query"]) == AUDIT_MAX_STRING == 500
+    assert logged["query"].endswith("...")
+    assert len(logged["tags"][0]) == 500
+    assert logged["tags"][1] == "short"
+    assert logged["filters"] == {"max_price": 1.5}
+    assert logged["note"] is None
+
+
+def test_audit_caps_unknown_long_keys(ctx: ToolContext) -> None:
+    registry = ToolRegistry([make_tool()])
+    _, audit = execute(registry, "search_catalog", {"k" * 900: 1}, ctx, ["search_catalog"])
+    assert all(len(key) <= 500 for key in audit["input"])

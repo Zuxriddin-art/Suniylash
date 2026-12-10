@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import pathlib
 from collections.abc import Callable
 from typing import Any
@@ -142,7 +143,7 @@ def call(recorder: Recorder, request: LLMRequest | None = None, **options: Any) 
 def test_request_shape_with_refusal_fallback() -> None:
     recorder = Recorder()
     request = make_request()
-    call(recorder, request)
+    call(recorder, request, refusal_fallback=True)
     body, headers = recorder.body, recorder.headers
 
     assert recorder.requests[-1].url.path == "/v1/messages"
@@ -159,8 +160,9 @@ def test_request_shape_with_refusal_fallback() -> None:
     assert body["tools"] == list(TOOLS)
     assert [tool["name"] for tool in body["tools"]] == ["a_tool", "b_tool"]
     assert all(tool["strict"] is True for tool in body["tools"])
-    # Refusal fallback is on by default.
-    assert REFUSAL_FALLBACK_BETA in headers["anthropic-beta"]
+    # Refusal fallback, when turned on, uses this exact beta and the default chain.
+    assert REFUSAL_FALLBACK_BETA == "server-side-fallback-2026-07-01"
+    assert headers["anthropic-beta"] == "server-side-fallback-2026-07-01"
     assert body["fallbacks"] == "default"
     for key in FORBIDDEN_KEYS:
         assert key not in body
@@ -171,7 +173,7 @@ def test_request_shape_with_refusal_fallback() -> None:
 
 def test_request_shape_without_refusal_fallback() -> None:
     recorder = Recorder()
-    call(recorder, refusal_fallback=False)
+    call(recorder)  # off by default
     body, headers = recorder.body, recorder.headers
     assert "fallbacks" not in body
     assert "betas" not in body
@@ -299,6 +301,10 @@ def error_body(error_type: str, error_code: str | None = None) -> dict[str, Any]
         (400, "invalid_request_error", None, LLMRequestError),
         (404, "not_found_error", None, LLMRequestError),
         (413, "request_too_large", None, LLMRequestError),
+        (402, "billing_error", None, LLMConfigError),
+        (408, "timeout_error", None, LLMUnavailableError),
+        (409, "conflict_error", None, LLMUnavailableError),
+        (422, "invalid_request_error", None, LLMRequestError),
     ],
 )
 def test_status_errors_are_mapped(
@@ -353,6 +359,51 @@ def test_sdk_retries_are_used() -> None:
     response = call(Recorder(reply), max_retries=1)
     assert response.stop_reason == "tool_use"
     assert len(attempts) == 2
+
+
+def test_credentials_error_during_a_request_is_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def go() -> None:
+        client = make_client(Recorder())
+
+        async def refresh_fails(**kwargs: Any) -> Any:
+            raise anthropic.CredentialsError(f"token refresh failed for {FAKE_KEY}")
+
+        monkeypatch.setattr(client._client.messages, "create", refresh_fails)
+        try:
+            await client.create(make_request())
+        finally:
+            await client.aclose()
+
+    with pytest.raises(LLMConfigError) as exc:
+        run(go())
+    assert FAKE_KEY not in str(exc.value)
+    assert exc.value.__cause__ is None
+
+
+def test_client_defaults() -> None:
+    client = AnthropicLLMClient(FAKE_KEY)
+    assert client._client.max_retries == 1
+    assert client._refusal_fallback is False
+
+
+def test_sdk_debug_logs_never_hold_customer_text(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    for name in ("anthropic", "httpx2"):
+        logging.getLogger(name).setLevel(logging.DEBUG)  # as ANTHROPIC_LOG=debug would
+    call(Recorder())  # creating the client pins the SDK loggers to WARNING
+    assert logging.getLogger("anthropic").level == logging.WARNING
+    assert logging.getLogger("httpx2").level == logging.WARNING
+    assert CUSTOMER_TEXT not in caplog.text
+    assert "olmaning" not in caplog.text
+
+
+def test_caller_cache_control_on_last_system_block_is_kept() -> None:
+    hour = {"type": "ephemeral", "ttl": "1h"}
+    system = (SYSTEM[0], {**SYSTEM[1], "cache_control": hour})
+    recorder = Recorder()
+    call(recorder, make_request(system=system))
+    assert recorder.body["system"][-1]["cache_control"] == hour
+    assert recorder.body["cache_control"] == {"type": "ephemeral"}
 
 
 # --- credentials --------------------------------------------------------------------------

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -383,6 +383,21 @@ class Repository:
                 )
                 for row in reversed(rows)
             ]
+
+    def count_messages(self, tenant_id: int, conversation_id: int) -> int:
+        """How many messages the conversation holds; 0 for another tenant's conversation."""
+        require_id("tenant_id", tenant_id)
+        require_id("conversation_id", conversation_id)
+        with self._session_factory() as session:
+            count = session.scalar(
+                select(func.count())
+                .select_from(MessageRow)
+                .where(
+                    MessageRow.tenant_id == tenant_id,
+                    MessageRow.conversation_id == conversation_id,
+                )
+            )
+            return int(count or 0)
 
     def history(self, tenant_id: int, conversation_id: int, limit: int = 50) -> list[Message]:
         """The last ``limit`` messages in the order they were stored (row id), oldest first.

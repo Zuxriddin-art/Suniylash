@@ -12,8 +12,8 @@ Request shape (Messages API, our own tool loop; see the ``claude-api`` skill):
 - No ``tool_choice``: ``auto`` is the default and ``any``/``tool`` are a 400.
 - No ``temperature``, ``top_p`` or ``top_k``: API version 2026-10-21 (anthropic 2.x)
   rejects them on every model.
-- Refusal fallback (on by default): the beta endpoint with
-  ``betas=["server-side-fallback-2026-07-01"]`` and ``fallbacks="default"``, so a
+- Refusal fallback (off by default, see :class:`AnthropicLLMClient`): the beta endpoint
+  with ``betas=["server-side-fallback-2026-07-01"]`` and ``fallbacks="default"``, so a
   policy decline is re-run server-side on a fallback model in the same call.
 
 Prompt caching (shared/prompt-caching.md). Render order is tools -> system -> messages
@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -53,6 +54,8 @@ MAX_CACHE_BREAKPOINTS = 4
 _EPHEMERAL = {"type": "ephemeral"}
 # Breakpoints this module adds itself: the last system block plus automatic caching.
 _OWN_BREAKPOINTS = 2
+# At DEBUG the SDK logs request options, which hold customer messages; keep these quiet.
+_QUIET_LOGGERS = ("anthropic", "httpx2", "httpcore2")
 
 Block = dict[str, Any]
 
@@ -220,7 +223,8 @@ def build_params(request: LLMRequest) -> dict[str, Any]:
     Copies what it changes, so ``request`` is never modified.
     """
     system = [dict(block) for block in request.system]
-    system[-1]["cache_control"] = dict(_EPHEMERAL)
+    # A caller's own marker on the last block (for example a 1-hour TTL) is kept.
+    system[-1].setdefault("cache_control", dict(_EPHEMERAL))
     caller_markers = _count_cache_markers(request.system[:-1]) + _count_cache_markers(request.tools)
     for message in request.messages:
         content = message.get("content")
@@ -278,6 +282,13 @@ class AnthropicLLMClient:
     ``httpx2.AsyncClient``, normally ``anthropic.DefaultAsyncHttpxClient(...)`` (a
     proxy, or a mock transport in tests). The SDK retries 408/409/429/5xx and
     connection errors itself, ``max_retries`` times.
+
+    ``refusal_fallback`` is off by default. Server-side fallback re-runs a declined
+    request on Claude Sonnet 5, which does not support the mid-conversation system
+    messages the agent sends, and that cannot be checked without a live call. A refusal
+    already ends in a fallback text and a hand-off to a person, which suits a support
+    bot. Creating a client sets the SDK's loggers to WARNING: at DEBUG they log request
+    bodies, which hold customer messages.
     """
 
     def __init__(
@@ -285,12 +296,14 @@ class AnthropicLLMClient:
         api_key: str | None,
         *,
         timeout: float = 60.0,
-        max_retries: int = 2,
-        refusal_fallback: bool = True,
+        max_retries: int = 1,
+        refusal_fallback: bool = False,
         http_client: Any = None,
     ) -> None:
         if api_key is not None and not api_key.strip():
             raise LLMConfigError("the Claude API key is blank")
+        for name in _QUIET_LOGGERS:
+            logging.getLogger(name).setLevel(logging.WARNING)
         options: dict[str, Any] = {"timeout": timeout, "max_retries": max_retries}
         if api_key is not None:
             options["api_key"] = api_key
@@ -329,14 +342,21 @@ class AnthropicLLMClient:
             raise _status_error(LLMConfigError, "spend limit reached", exc) from None
         except anthropic.RateLimitError as exc:
             raise _status_error(LLMUnavailableError, "rate limited", exc) from None
-        except anthropic.InternalServerError as exc:  # 5xx, including 503, 504 and 529
+        except anthropic.InternalServerError as exc:  # every 5xx, including 503, 504 and 529
             raise _status_error(LLMUnavailableError, "unavailable", exc) from None
+        except (anthropic.RequestTimeoutError, anthropic.ConflictError) as exc:  # 408, 409
+            raise _status_error(LLMUnavailableError, "busy", exc) from None
         except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
             raise _status_error(LLMConfigError, "rejected the credentials", exc) from None
+        except anthropic.PaymentRequiredError as exc:  # 402
+            raise _status_error(LLMConfigError, "billing problem", exc) from None
         except anthropic.APIStatusError as exc:
-            if exc.status_code >= 500:
-                raise _status_error(LLMUnavailableError, "unavailable", exc) from None
             raise _status_error(LLMRequestError, "rejected the request", exc) from None
+        except anthropic.CredentialsError:
+            # A profile token could not be loaded or refreshed for this request.
+            raise LLMConfigError(
+                "the Claude credentials could not be used; run `ant auth login`"
+            ) from None
         except anthropic.AnthropicError as exc:
             raise LLMError(f"Claude API call failed ({type(exc).__name__})") from None
         return _to_response(message)
