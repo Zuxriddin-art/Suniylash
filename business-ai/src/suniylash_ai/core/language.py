@@ -49,23 +49,23 @@ from functools import lru_cache
 
 
 class Language(StrEnum):
-    uz_latn = "uz_latn"
-    uz_cyrl = "uz_cyrl"
-    ru = "ru"
-    en = "en"
-    mixed = "mixed"
-    unknown = "unknown"
+    UZ_LATN = "uz_latn"
+    UZ_CYRL = "uz_cyrl"
+    RU = "ru"
+    EN = "en"
+    MIXED = "mixed"
+    UNKNOWN = "unknown"
 
 
 # Languages the assistant can reply in, in the fixed order used for scores and ties.
 REPLY_LANGUAGES: tuple[Language, ...] = (
-    Language.uz_latn,
-    Language.uz_cyrl,
-    Language.ru,
-    Language.en,
+    Language.UZ_LATN,
+    Language.UZ_CYRL,
+    Language.RU,
+    Language.EN,
 )
 # Mixing two of these is Uzbek-Russian code-switching and is reported as ``mixed``.
-_CODE_SWITCH = frozenset({Language.uz_latn, Language.uz_cyrl, Language.ru})
+_CODE_SWITCH = frozenset({Language.UZ_LATN, Language.UZ_CYRL, Language.RU})
 
 # --- Thresholds -------------------------------------------------------------------------
 # Weight of one listed strong word, and of one weak (short or ambiguous) word or clue.
@@ -214,16 +214,16 @@ NEUTRAL_WORDS = _words(
 
 def _build_lexicon() -> dict[str, tuple[tuple[Language, float], ...]]:
     lists = (
-        (UZ_LATN_STRONG, Language.uz_latn, STRONG),
-        (UZ_LATN_WEAK, Language.uz_latn, WEAK),
-        (UZ_CYRL_STRONG, Language.uz_cyrl, STRONG),
-        (UZ_CYRL_WEAK, Language.uz_cyrl, WEAK),
-        (RU_STRONG, Language.ru, STRONG),
-        (RU_WEAK, Language.ru, WEAK),
-        (RU_LATN_STRONG, Language.ru, STRONG),
-        (RU_LATN_WEAK, Language.ru, WEAK),
-        (EN_STRONG, Language.en, STRONG),
-        (EN_WEAK, Language.en, WEAK),
+        (UZ_LATN_STRONG, Language.UZ_LATN, STRONG),
+        (UZ_LATN_WEAK, Language.UZ_LATN, WEAK),
+        (UZ_CYRL_STRONG, Language.UZ_CYRL, STRONG),
+        (UZ_CYRL_WEAK, Language.UZ_CYRL, WEAK),
+        (RU_STRONG, Language.RU, STRONG),
+        (RU_WEAK, Language.RU, WEAK),
+        (RU_LATN_STRONG, Language.RU, STRONG),
+        (RU_LATN_WEAK, Language.RU, WEAK),
+        (EN_STRONG, Language.EN, STRONG),
+        (EN_WEAK, Language.EN, WEAK),
     )
     lexicon: dict[str, dict[Language, float]] = {}
     for words, language, weight in lists:
@@ -347,11 +347,11 @@ def _latin_clues(word: str) -> _Clues:
     clues = _Clues()
     consonants = _LATN_CONSONANTS
     if "o'" in word or "g'" in word or _Q_NOT_BEFORE_U.search(word):
-        clues.add(Language.uz_latn, STRONG)
+        clues.add(Language.UZ_LATN, STRONG)
     if any(part in word for part in _UZ_LATN_STRONG_PARTS) or any(
         _ends(word, s, min_stem=2) for s in ("siz", "sizmi", "sizlar")
     ):
-        clues.add(Language.uz_latn, STRONG)
+        clues.add(Language.UZ_LATN, STRONG)
     elif (
         _ends(word, "mi", min_stem=2, before=consonants)
         or any(
@@ -363,13 +363,13 @@ def _latin_clues(word: str) -> _Clues:
         or any(_ends(word, s, min_stem=3, before=consonants) for s in _UZ_LATN_VERB_ENDINGS)
         or any(_ends(word, s, min_stem=2) for s in ("aydi", "moq"))
     ):
-        clues.add(Language.uz_latn, WEAK)
+        clues.add(Language.UZ_LATN, WEAK)
     if "zh" in word or "shch" in word:
-        clues.add(Language.ru, STRONG)
+        clues.add(Language.RU, STRONG)
     elif "kh" in word or word.endswith(_RU_LATN_ENDINGS):
-        clues.add(Language.ru, WEAK)
+        clues.add(Language.RU, WEAK)
     if "w" in word or "th" in word or word.endswith(_EN_ENDINGS):
-        clues.add(Language.en, WEAK)
+        clues.add(Language.EN, WEAK)
     return clues
 
 
@@ -388,11 +388,11 @@ def _cyrillic_clues(word: str) -> _Clues:
     clues = _Clues()
     consonants = _CYRL_CONSONANTS
     if any(char in _UZ_CYRL_LETTERS for char in word):
-        clues.add(Language.uz_cyrl, STRONG)
+        clues.add(Language.UZ_CYRL, STRONG)
     if any(part in word for part in _UZ_CYRL_STRONG_PARTS) or any(
         _ends(word, s, min_stem=2) for s in ("сиз", "сизми", "сизлар")
     ):
-        clues.add(Language.uz_cyrl, STRONG)
+        clues.add(Language.UZ_CYRL, STRONG)
     elif (
         _ends(word, "ми", min_stem=2, before=consonants)
         or any(
@@ -404,11 +404,11 @@ def _cyrillic_clues(word: str) -> _Clues:
         or any(_ends(word, s, min_stem=3, before=consonants) for s in _UZ_CYRL_VERB_ENDINGS)
         or any(_ends(word, s, min_stem=2) for s in ("айди", "моқ", "мок"))
     ):
-        clues.add(Language.uz_cyrl, WEAK)
+        clues.add(Language.UZ_CYRL, WEAK)
     if "ы" in word or "щ" in word or word.endswith(_RU_STRONG_ENDINGS):
-        clues.add(Language.ru, STRONG)
+        clues.add(Language.RU, STRONG)
     elif word.endswith(_RU_ENDINGS) or "ь" in word:
-        clues.add(Language.ru, WEAK)
+        clues.add(Language.RU, WEAK)
     return clues
 
 
@@ -423,10 +423,10 @@ def _word_evidence(word: str) -> tuple[tuple[Language, float], ...]:
     cyrillic = sum(_is_cyrillic(c) for c in word) > len(word) / 2
     if cyrillic:
         if _uzbek_stem(word, _UZ_CYRL_SUFFIXES, UZ_CYRL_STRONG):
-            return ((Language.uz_cyrl, STRONG),)
+            return ((Language.UZ_CYRL, STRONG),)
         return tuple(_cyrillic_clues(word).scores.items())
     if _uzbek_stem(word, _UZ_LATN_SUFFIXES, UZ_LATN_STRONG):
-        return ((Language.uz_latn, STRONG),)
+        return ((Language.UZ_LATN, STRONG),)
     return tuple(_latin_clues(word).scores.items())
 
 
@@ -469,7 +469,7 @@ def _require_reply_language(name: str, value: object) -> Language:
 def detect_language(
     text: str,
     *,
-    default: Language = Language.uz_latn,
+    default: Language = Language.UZ_LATN,
     previous: Language | None = None,
 ) -> Detection:
     """Detect the language of one customer message and the language to reply in.
@@ -495,7 +495,7 @@ def detect_language(
     total = sum(raw.values())
     if total <= 0:
         zero = {language.value: 0.0 for language in REPLY_LANGUAGES}
-        return Detection(Language.unknown, 0.0, zero, fallback)
+        return Detection(Language.UNKNOWN, 0.0, zero, fallback)
 
     preference = [lang for lang in (previous, default) if lang is not None]
 
@@ -518,7 +518,7 @@ def detect_language(
     ]
     dominant = ranked[0]
     if len(switched) >= 2:
-        language = Language.mixed
+        language = Language.MIXED
         confidence = (shares[switched[0]] + shares[switched[1]]) * evidence
     else:
         language = dominant

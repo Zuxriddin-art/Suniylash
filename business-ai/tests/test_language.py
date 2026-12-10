@@ -16,7 +16,7 @@ from suniylash_ai.core import language as language_module
 
 SAMPLES_PATH = Path(__file__).parent / "data" / "language_samples.json"
 SAMPLES = json.loads(SAMPLES_PATH.read_text(encoding="utf-8"))
-REPLY_LANGUAGES_ORDERED = [Language.uz_latn, Language.uz_cyrl, Language.ru, Language.en]
+REPLY_LANGUAGES_ORDERED = [Language.UZ_LATN, Language.UZ_CYRL, Language.RU, Language.EN]
 REPLY_LANGUAGES = set(REPLY_LANGUAGES_ORDERED)
 
 # Short or ambiguous input: no language evidence at all.
@@ -93,10 +93,10 @@ def test_sample_set_accuracy_is_100_percent() -> None:
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("Assalomu alaykum, narxi qancha?", Language.uz_latn),
-        ("Ассалому алайкум, нархи қанча?", Language.uz_cyrl),
-        ("Здравствуйте, сколько стоит доставка?", Language.ru),
-        ("Hello, how much is delivery?", Language.en),
+        ("Assalomu alaykum, narxi qancha?", Language.UZ_LATN),
+        ("Ассалому алайкум, нархи қанча?", Language.UZ_CYRL),
+        ("Здравствуйте, сколько стоит доставка?", Language.RU),
+        ("Hello, how much is delivery?", Language.EN),
     ],
     ids=["uz_latn", "uz_cyrl", "ru", "en"],
 )
@@ -110,71 +110,71 @@ def test_confident_language_is_the_reply_language(text: str, expected: Language)
 
 def test_mixed_replies_in_the_dominant_language() -> None:
     uzbek_heavy = detect_language(
-        "Salom, dostavka bormi? Ertaga kerak, pozhaluysta", previous=Language.ru
+        "Salom, dostavka bormi? Ertaga kerak, pozhaluysta", previous=Language.RU
     )
-    assert uzbek_heavy.language == Language.mixed
-    assert uzbek_heavy.reply_language == Language.uz_latn
+    assert uzbek_heavy.language == Language.MIXED
+    assert uzbek_heavy.reply_language == Language.UZ_LATN
 
     russian_heavy = detect_language(
-        "Assalomu alaykum, skolko stoit dostavka segodnya?", previous=Language.uz_latn
+        "Assalomu alaykum, skolko stoit dostavka segodnya?", previous=Language.UZ_LATN
     )
-    assert russian_heavy.language == Language.mixed
-    assert russian_heavy.reply_language == Language.ru
+    assert russian_heavy.language == Language.MIXED
+    assert russian_heavy.reply_language == Language.RU
 
     # English is not part of code-switching, but it can still be the strongest language.
     english_heavy = detect_language("Hello, how much? narxi qancha, skolko stoit?")
-    assert english_heavy.language == Language.mixed
-    assert english_heavy.reply_language == Language.en
+    assert english_heavy.language == Language.MIXED
+    assert english_heavy.reply_language == Language.EN
 
 
 def test_one_borrowed_word_in_a_longer_message_is_not_mixed() -> None:
     # "dostavka" is under a quarter of the evidence here, so this is plain Uzbek.
     detection = detect_language("Salom, dostavka bormi? Ertaga kerak edi")
-    assert detection.language == Language.uz_latn
-    assert detection.reply_language == Language.uz_latn
+    assert detection.language == Language.UZ_LATN
+    assert detection.reply_language == Language.UZ_LATN
 
 
 def test_mixed_tie_goes_to_previous_language_then_default() -> None:
     # One Uzbek and one Russian word in the same script: an even split.
     text = "rahmat spasibo"
-    assert detect_language(text, previous=Language.ru).reply_language == Language.ru
-    assert detect_language(text, previous=Language.uz_latn).reply_language == Language.uz_latn
-    assert detect_language(text, default=Language.ru).reply_language == Language.ru
-    assert detect_language(text).language == Language.mixed
+    assert detect_language(text, previous=Language.RU).reply_language == Language.RU
+    assert detect_language(text, previous=Language.UZ_LATN).reply_language == Language.UZ_LATN
+    assert detect_language(text, default=Language.RU).reply_language == Language.RU
+    assert detect_language(text).language == Language.MIXED
 
 
 @pytest.mark.parametrize("text", AMBIGUOUS.values(), ids=AMBIGUOUS.keys())
 def test_ambiguous_input_uses_previous_language(text: str) -> None:
-    detection = detect_language(text, previous=Language.ru)
-    assert detection.language == Language.unknown
-    assert detection.reply_language == Language.ru
+    detection = detect_language(text, previous=Language.RU)
+    assert detection.language == Language.UNKNOWN
+    assert detection.reply_language == Language.RU
 
 
 @pytest.mark.parametrize("text", AMBIGUOUS.values(), ids=AMBIGUOUS.keys())
 def test_ambiguous_input_without_previous_uses_default(text: str) -> None:
-    assert detect_language(text).reply_language == Language.uz_latn
-    assert detect_language(text, default=Language.en).reply_language == Language.en
+    assert detect_language(text).reply_language == Language.UZ_LATN
+    assert detect_language(text, default=Language.EN).reply_language == Language.EN
 
 
 @pytest.mark.parametrize("text", ["da", "ha", "no", "a"], ids=["da", "ha", "no", "a"])
 def test_one_short_word_is_low_confidence_and_keeps_previous(text: str) -> None:
-    detection = detect_language(text, previous=Language.uz_cyrl)
+    detection = detect_language(text, previous=Language.UZ_CYRL)
     assert detection.confidence < language_module.LOW_CONFIDENCE
-    assert detection.reply_language == Language.uz_cyrl
+    assert detection.reply_language == Language.UZ_CYRL
 
 
 def test_previous_does_not_override_a_confident_detection() -> None:
-    detection = detect_language("Сколько стоит доставка до центра?", previous=Language.en)
-    assert detection.reply_language == Language.ru
+    detection = detect_language("Сколько стоит доставка до центра?", previous=Language.EN)
+    assert detection.reply_language == Language.RU
 
 
 @pytest.mark.parametrize("text", EMPTY.values(), ids=EMPTY.keys())
 def test_empty_whitespace_and_emoji_only_are_unknown(text: str) -> None:
     detection = detect_language(text)
-    assert detection.language == Language.unknown
+    assert detection.language == Language.UNKNOWN
     assert detection.confidence == 0.0
     assert detection.scores == {"uz_latn": 0.0, "uz_cyrl": 0.0, "ru": 0.0, "en": 0.0}
-    assert detection.reply_language == Language.uz_latn
+    assert detection.reply_language == Language.UZ_LATN
 
 
 # --- Normalization ----------------------------------------------------------------------
@@ -196,7 +196,7 @@ def test_apostrophe_variants_give_the_same_result(mark: str) -> None:
     reference = detect_language(template.format(m="'"))
     detection = detect_language(template.format(m=mark))
     assert detection == reference
-    assert detection.language == Language.uz_latn
+    assert detection.language == Language.UZ_LATN
 
 
 def test_detection_does_not_depend_on_case_digits_or_emoji() -> None:
@@ -213,12 +213,12 @@ def test_links_mentions_and_emails_are_ignored() -> None:
 
 
 def test_text_glued_after_a_period_is_not_taken_for_a_domain() -> None:
-    assert detect_language("Salom.Narxi qancha?").language == Language.uz_latn
+    assert detect_language("Salom.Narxi qancha?").language == Language.UZ_LATN
 
 
 def test_common_english_words_do_not_trigger_uzbek_suffixes() -> None:
     text = "Is a similar regular size popular? I need a dollar price for the particular item"
-    assert detect_language(text).language == Language.en
+    assert detect_language(text).language == Language.EN
 
 
 # --- Validation and data types ----------------------------------------------------------
@@ -227,11 +227,11 @@ def test_common_english_words_do_not_trigger_uzbek_suffixes() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"default": Language.mixed},
-        {"default": Language.unknown},
+        {"default": Language.MIXED},
+        {"default": Language.UNKNOWN},
         {"default": "fr"},
-        {"previous": Language.mixed},
-        {"previous": Language.unknown},
+        {"previous": Language.MIXED},
+        {"previous": Language.UNKNOWN},
         {"previous": "uzbek"},
         {"previous": 3},
     ],
@@ -252,7 +252,7 @@ def test_invalid_default_or_previous_raises(kwargs: dict) -> None:
 
 def test_string_values_are_accepted_for_default_and_previous() -> None:
     detection = detect_language("?", default="ru", previous="en")
-    assert detection.reply_language == Language.en
+    assert detection.reply_language == Language.EN
 
 
 def test_non_string_text_raises_type_error() -> None:
@@ -263,11 +263,11 @@ def test_non_string_text_raises_type_error() -> None:
 def test_detection_is_frozen_and_validates() -> None:
     detection = detect_language("salom")
     with pytest.raises(FrozenInstanceError):
-        detection.language = Language.ru  # type: ignore[misc]
+        detection.language = Language.RU  # type: ignore[misc]
     with pytest.raises(ValueError):
-        Detection(Language.mixed, 0.5, {}, Language.mixed)
+        Detection(Language.MIXED, 0.5, {}, Language.MIXED)
     with pytest.raises(ValueError):
-        Detection(Language.ru, 1.5, {}, Language.ru)
+        Detection(Language.RU, 1.5, {}, Language.RU)
 
 
 def test_language_values_fit_the_message_language_column() -> None:
