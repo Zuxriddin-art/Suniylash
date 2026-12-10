@@ -1,0 +1,23 @@
+sku,name,aliases,category,price_som,stock,unit
+TSHIRT-WHT-M,Oq futbolka (M),белая футболка; white t-shirt,Kiyim,89000,25,dona
+TSHIRT-BLK-L,Qora futbolka (L),черная футболка; black t-shirt,Kiyim,89000,0,dona
+KIDS-TSHIRT-110,Bolalar futbolkasi (110),детская футболка; kids t-shirt,Bolalar,59000,15,dona
+JEANS-BLU-32,Ko'k jinsi shim (32),синие джинсы; blue jeans,Kiyim,249000,8,dona
+DRESS-RED-S,Qizil ko'ylak (S),красное платье; red dress,Kiyim,320000,3,dona
+SHIRT-WHT-40,Oq erkaklar ko'ylagi (40),белая мужская рубашка; white men's shirt,Kiyim,199000,9,dona
+HOODIE-GRY-M,Kulrang xudi (M),серое худи; grey hoodie,Kiyim,279000,7,dona
+JACKET-WIN-L,Qishki kurtka (L),зимняя куртка; winter jacket,Kiyim,890000,4,dona
+TRACKSUIT-M,Sport kostyumi (M),спортивный костюм; tracksuit,Kiyim,380000,6,dona
+PAJAMA-L,Pijama (L),пижама; pajamas,Kiyim,160000,8,dona
+SNEAKER-WHT-42,Oq krossovka (42),белые кроссовки; white sneakers,Poyabzal,450000,5,juft
+SNEAKER-BLK-40,Qora krossovka (40),черные кроссовки; black sneakers,Poyabzal,450000,2,juft
+BOOTS-BRN-41,Jigarrang etik (41),коричневые ботинки; brown boots,Poyabzal,590000,,juft
+SLIPPERS-38,Uy shippagi (38),домашние тапочки; home slippers,Poyabzal,69000,20,juft
+SOCKS-PACK5,Paypoq (5 juft),носки 5 пар; socks 5 pairs,Aksessuar,45000,40,to'plam
+CAP-BLK,Qora kepka,черная кепка; black cap,Aksessuar,75000,12,dona
+BAG-SCHOOL,Maktab sumkasi,школьный рюкзак; school backpack,Aksessuar,210000,6,dona
+SCARF-WOOL,Jun sharf,шерстяной шарф; wool scarf,Aksessuar,130000,10,dona
+BELT-LTH,Charm kamar,кожаный ремень; leather belt,Aksessuar,150000,11,dona
+GLOVES-WIN,Qishki qo'lqop,зимние перчатки; winter gloves,Aksessuar,85000,0,juft
+UMBRELLA,Soyabon,зонт; umbrella,Aksessuar,120000,5,dona
+GIFT-CARD-100,Sovg'a kartasi 100 000 so'm,подарочная карта; gift card,Sovg'a,100000,,dona
