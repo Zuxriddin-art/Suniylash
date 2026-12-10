@@ -18,6 +18,9 @@ DEFAULT_ROUTER_MODEL = "claude-haiku-5-5"
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_ENV_FILE = ".env"
 LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+# Claude effort levels, lowest first. "low" suits chat (fast, little thinking).
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_EFFORT = "low"
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
@@ -29,6 +32,7 @@ ENV_VARS: dict[str, str] = {
     "database_url": "DATABASE_URL",
     "default_model": "SUNIYLASH_DEFAULT_MODEL",
     "router_model": "SUNIYLASH_ROUTER_MODEL",
+    "effort": "SUNIYLASH_EFFORT",
     "demo_mode": "DEMO_MODE",
     "log_level": "LOG_LEVEL",
 }
@@ -48,6 +52,7 @@ class Settings:
     database_url: str = DEFAULT_DATABASE_URL
     default_model: str = DEFAULT_MODEL
     router_model: str = DEFAULT_ROUTER_MODEL
+    effort: str = DEFAULT_EFFORT
     demo_mode: bool = False
     log_level: str = DEFAULT_LOG_LEVEL
 
@@ -137,6 +142,16 @@ def _parse_log_level(env: Mapping[str, str]) -> str:
     return level
 
 
+def _parse_effort(env: Mapping[str, str]) -> str:
+    value = _get(env, "effort")
+    if value is None:
+        return DEFAULT_EFFORT
+    effort = value.lower()
+    if effort not in EFFORT_LEVELS:
+        raise ConfigError(f"SUNIYLASH_EFFORT must be one of {', '.join(EFFORT_LEVELS)}")
+    return effort
+
+
 def read_env_file(path: str | Path) -> dict[str, str]:
     """Parse a simple ``.env`` file: ``KEY=value`` lines, ``#`` comments, optional
     ``export`` prefix and matching surrounding quotes. A missing file gives ``{}``.
@@ -183,6 +198,7 @@ def load_settings(
         database_url=_get(env, "database_url") or DEFAULT_DATABASE_URL,
         default_model=_get(env, "default_model") or DEFAULT_MODEL,
         router_model=_get(env, "router_model") or DEFAULT_ROUTER_MODEL,
+        effort=_parse_effort(env),
         demo_mode=_parse_bool(env, "demo_mode", default=False),
         log_level=_parse_log_level(env),
     )
