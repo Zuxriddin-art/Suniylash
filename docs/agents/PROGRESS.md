@@ -16,7 +16,7 @@ Each run appends one entry at the top, newest first:
 ## 2026-12-10 15:30 UTC — B4 Claude agent loop
 - Founder merged #4 (B3 done). B5 (Telegram) is being built in parallel in a separate worktree, at the founder's request.
 - Did: `core/llm.py` (Claude client behind a small interface + deterministic fake), `core/prompts.py` (versioned system prompt v2, per-turn note, fallback texts in uz-Latin/uz-Cyrillic/ru/en), `core/tools.py` (tool registry, strict schemas, tenant-bound `TenantScope`, built-in `handoff_to_human`), `core/agent.py` (`Assistant`: the conversation loop). Messages API with our own tool loop, `claude-sonnet-5-5`, effort `low` (`SUNIYLASH_EFFORT`), prompt caching on tools+system and the conversation, 90 s turn deadline. Any failure, refusal or step limit sends a fallback text in the customer's language and hands the chat to a human.
-- PR: pending
+- PR: https://github.com/Zuxriddin-art/Suniylash/pull/5
 - Tests: passed locally on Python 3.12.3 and 3.13.18 — ruff clean, pytest 937 passed, evals 2 passed. qa-security first returned FAIL (a failure after storing a message lost it; no test pinned which tenant a tool ran for) plus 16 smaller items; all fixed, and QA's surviving mutants now fail. No live Claude API call was made (no key, and agents do not spend money): caching hits and real model behaviour are unverified.
 - Blocked / needs founder: nothing to merge it. An Anthropic API key is needed for the first live run (B7) and for live evals (B8).
 - Next: B5 PR (stacked on this one), then B6 tools. Open question for B8: whether Sonnet 5.5 always calls `handoff_to_human` when it promises a manager.
