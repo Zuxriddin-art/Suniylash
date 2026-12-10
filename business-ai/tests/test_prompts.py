@@ -349,7 +349,9 @@ def test_v3_order_rules() -> None:
     assert "Never work out prices or totals yourself" in orders
     assert orders.endswith(
         "If the customer wants to change or cancel an order that already has a number, "
-        "do not create another order; call the handoff_to_human tool."
+        "do not create another order; call the handoff_to_human tool. If they want "
+        "another, separate order with the same items and details, call the "
+        "handoff_to_human tool as well."
     )
     assert "Products:" not in rules_text(["create_order"])
     assert "Use SKUs exactly as the knowledge section gives them." in rules_text(["create_order"])

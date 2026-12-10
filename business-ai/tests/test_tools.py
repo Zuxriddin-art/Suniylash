@@ -741,6 +741,9 @@ def digits_of(value: Any) -> str:
         ("\uff19\uff19\uff10\uff10\uff10\uff11\uff12\uff13\uff14", "***34"),  # full-width
         ("\u0669\u0669\u0660\u0660\u0660\u0661\u0662\u0663\u0664", "***34"),  # Arabic-Indic
         ("(99) 000-12-34 uyda", "(***34 uyda"),
+        ("99,000,12,34", "***34"),
+        ("Tel: 99,000,12,34.", "Tel: ***34."),
+        ("1,250,000 so'm", "1,250,000 so'm"),
         ("Narxi 450 000 so'm, 2 ta, 42-razmer", "Narxi 450 000 so'm, 2 ta, 42-razmer"),
         ("Uy 12, kvartira 34, 1 250 000 so'm", "Uy 12, kvartira 34, 1 250 000 so'm"),
     ],
@@ -793,3 +796,84 @@ def test_handoff_note_is_masked_in_both_audit_rows(repo: Repository, ctx: ToolCo
     assert handoff.details["note"] == "Mijoz qo'ng'iroq so'radi: ***34"
     for row in rows:
         assert LOCAL_DIGITS not in digits_of(row.details)
+
+
+ITEMS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"sku": {"type": "string"}, "quantity": {"type": "integer"}},
+                "required": ["sku", "quantity"],
+                "additionalProperties": False,
+            },
+        },
+        "note": {"type": "string"},
+    },
+    "required": ["items"],
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("sku", "audited"),
+    [
+        ("4780000123456", "4780000123456"),  # EAN-13 barcode
+        ("47800001", "47800001"),  # EAN-8
+        ("00000001234", "00000001234"),  # an 11-digit 1C code
+        ("4780000123456-XL", "4780000123456-XL"),
+        ("+998 99 000 12 34", "***34"),
+        ("990001234", "***34"),
+        ("99 000 12 34", "***34"),
+        ("998990001234", "***34"),
+        ("998-99-000-12-34", "***34"),
+    ],
+)
+def test_product_codes_keep_barcodes_but_not_phone_numbers(
+    ctx: ToolContext, sku: str, audited: str
+) -> None:
+    registry = ToolRegistry([make_tool("create_order", schema=ITEMS_SCHEMA)])
+    items = [{"sku": sku, "quantity": 1}]
+    paths = [
+        ("create_order", {"items": items}, ["create_order"], "ok"),
+        ("create_order", {"items": items, "extra": 1}, ["create_order"], "invalid_input"),
+        ("create_order", {"items": items}, [], "not_available"),
+        ("made_up_tool", {"items": items}, ["create_order"], "not_available"),
+    ]
+    for name, tool_input, enabled, status in paths:
+        _, audit = execute(registry, name, tool_input, ctx, enabled)
+        assert audit["status"] == status, name
+        assert audit["input"]["items"] == [{"sku": audited, "quantity": 1}], (name, status)
+        assert LOCAL_DIGITS not in digits_of(audit)
+
+
+def test_outside_product_codes_every_long_number_is_masked(ctx: ToolContext) -> None:
+    registry = ToolRegistry([make_tool("create_order", schema=ITEMS_SCHEMA)])
+    barcode = "4780000123456"
+    _, audit = execute(
+        registry,
+        "create_order",
+        {"items": [{"sku": barcode, "quantity": 1}], "note": f"shtrix-kod {barcode}"},
+        ctx,
+        ["create_order"],
+    )
+    assert audit["input"] == {
+        "items": [{"sku": barcode, "quantity": 1}],
+        "note": "shtrix-kod ***56",
+    }
+    # Only the input's own items[].sku is a product code field.
+    _, audit = execute(
+        registry, "made_up_tool", {"order": {"items": [{"sku": barcode}]}}, ctx, ["create_order"]
+    )
+    assert audit["input"] == {"order": {"items": [{"sku": "***56"}]}}
+    # A SKU sent as a number follows the same rule as text.
+    _, audit = execute(
+        registry,
+        "made_up_tool",
+        {"items": [{"sku": 4780000123456}, {"sku": 998990001234}]},
+        ctx,
+        ["create_order"],
+    )
+    assert audit["input"] == {"items": [{"sku": 4780000123456}, {"sku": "***34"}]}

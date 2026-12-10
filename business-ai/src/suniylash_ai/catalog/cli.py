@@ -7,7 +7,8 @@ tenant exists and that the whole file is valid (see
 :mod:`suniylash_ai.catalog.csv_import`), then replaces the tenant's catalog with
 ``Repository.replace_catalog``: new SKUs are added, changed ones updated, and SKUs
 missing from the file deactivated (never deleted). With ``--dry-run`` it only reports
-what would change. Nothing is written when the file has any problem.
+what would change. Nothing is written when the file has any problem, or when the
+catalog has too many different words for search (``catalog.check_catalog_size``).
 
 Only a regular file is read (not a pipe or a device), and at most ``MAX_FILE_BYTES`` of
 it. Output is counts only: no prices, nothing of other tenants and never the database
@@ -28,6 +29,7 @@ from typing import TextIO
 from sqlalchemy.exc import SQLAlchemyError
 
 from suniylash_ai.catalog.csv_import import MAX_CSV_CHARACTERS, CatalogError, parse_catalog_csv
+from suniylash_ai.catalog.matching import CatalogTooLarge
 from suniylash_ai.config import ConfigError, Settings, load_settings
 from suniylash_ai.storage import (
     ImportReport,
@@ -138,7 +140,12 @@ def _import(args: argparse.Namespace, settings: Settings | None, out: TextIO) ->
             raise _Problem(
                 f"{args.file.name}: {exc}\nNothing was imported.", EXIT_BAD_FILE
             ) from None
-        report = repo.replace_catalog(tenant_id, products, dry_run=args.dry_run)
+        try:
+            report = repo.replace_catalog(tenant_id, products, dry_run=args.dry_run)
+        except CatalogTooLarge as exc:
+            raise _Problem(
+                f"{args.file.name}: {exc}\nNothing was imported.", EXIT_BAD_FILE
+            ) from None
     except SQLAlchemyError as exc:
         raise _Problem(
             f"database error ({type(exc).__name__}); nothing was imported", EXIT_ERROR

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from suniylash_ai.catalog import Product, cli
+from suniylash_ai.catalog import Product, cli, matching
 from suniylash_ai.catalog.cli import EXIT_BAD_FILE, EXIT_ERROR, EXIT_OK, main
 from suniylash_ai.config import Settings
 from suniylash_ai.storage import Repository, init_db, make_engine, make_session_factory
@@ -252,3 +252,24 @@ def test_a_directory_is_refused(database: tuple[Settings, Repository], tmp_path:
     code, _, err = run_cli(settings, "import", "--tenant", "demo-shop", str(folder))
     assert code in (EXIT_BAD_FILE, EXIT_ERROR)  # refused when opened, or after
     assert err.startswith(("error: catalogs is not a regular file", "error: cannot read "))
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_catalog_with_too_many_words_is_refused(
+    database: tuple[Settings, Repository],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dry_run: bool,
+) -> None:
+    settings, repo = database
+    monkeypatch.setattr(matching, "MAX_CATALOG_TERMS", 5)
+    path = write(tmp_path, SMALL_CSV)
+    args = ["import", "--tenant", "demo-shop", str(path)] + (["--dry-run"] if dry_run else [])
+    code, out, err = run_cli(settings, *args)
+    assert (code, out) == (EXIT_BAD_FILE, "")
+    assert err.startswith(
+        "error: catalog.csv: the catalog has too many different words for search (more "
+        "than 5 words and word forms)."
+    )
+    assert err.endswith("\nNothing was imported.\n")
+    assert repo.list_products(tenant(repo, "demo-shop")) == []

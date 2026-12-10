@@ -38,11 +38,13 @@ do you have X?" and takes orders only from it, through two tools:
 - `create_order` takes SKUs and quantities; names, prices and the total always come from
   the catalog. It works in two steps: first it returns the summary and total for the
   customer to see; the order is created only when that exact order (same items, prices
-  and details) is confirmed after the customer has answered. A repeated confirmation
-  gives the same order number, never a second order; to change or cancel an order, the
-  assistant hands the chat to a person. It checks stock, but does not reduce it yet
-  (stock will come from 1C or Google Sheets).
-- Phone numbers are masked in the audit log, in every tool's input.
+  and details) is confirmed after the customer has answered. Confirming the same order
+  again within 3 hours gives the same order number, not a second order; a change, a
+  cancellation or a second identical order in that time goes to a person. Later the
+  same order is simply a new order (bread or lunch every day). It checks stock, but does
+  not reduce it yet (stock will come from 1C or Google Sheets).
+- Phone numbers are masked in the audit log, in every tool's input. In an order item's
+  SKU only phone-shaped numbers are masked, so barcodes and 1C codes stay readable.
 
 Turn them on for a business in its tenant settings: `"tools": ["search_catalog",
 "create_order"]`.
@@ -72,7 +74,8 @@ python -m suniylash_ai.catalog import --tenant demo catalog.csv
 The whole file is checked first: any problem is listed with its line and column, and
 nothing is saved. Then new SKUs are added, changed ones updated, and SKUs missing from the
 file are deactivated (never deleted, because past orders refer to them). `--dry-run` shows
-the counts without saving.
+the counts without saving. A catalog with more than 500,000 different words and word forms
+in its names, aliases and categories is refused: search could not keep it ready.
 
 ## Telegram bot
 

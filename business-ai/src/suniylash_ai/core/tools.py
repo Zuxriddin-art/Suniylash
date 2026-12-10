@@ -36,6 +36,7 @@ import asyncio
 import copy
 import inspect
 import json
+import logging
 import re
 import time
 import unicodedata
@@ -53,6 +54,8 @@ from suniylash_ai.storage.repo import product_from_row
 if TYPE_CHECKING:
     from suniylash_ai.storage.repo import Order, OrderPreview, Repository
 
+logger = logging.getLogger(__name__)
+
 # Our naming convention (not an API limit): lowercase snake_case, so a name the model
 # writes in another letter case matches at most one tool.
 TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -65,10 +68,16 @@ SCHEMA_KEYWORDS = frozenset(
 AUDIT_ACTOR = "assistant"
 AUDIT_MAX_STRING = 500
 _MAX_SHOWN_NAME = 64
+# Tool input fields that hold product codes: only phone-shaped numbers are masked there,
+# so a barcode or 1C code stays readable in the audit log.
+_CODE_FIELDS = frozenset({"items[].sku"})
+_UZ_COUNTRY_CODE = "998"
 _MAX_PROBLEMS = 10
 # A phone-like run: an optional "+", then 9 or more digits of any script, which may be
-# separated by spaces, brackets, dots, dashes of any kind, slashes or underscores.
-_PHONE_LIKE_RE = re.compile(r"\+?\d(?:[\s().\-/_\u2010-\u2015\u2212]*\d){8,}")
+# separated by spaces, brackets, dots, dashes of any kind, slashes, underscores, or a
+# comma between two digits ("99,000,12,34"; in "kvartira 34, 1 250 000" the comma and
+# space end the first number).
+_PHONE_LIKE_RE = re.compile(r"\+?\d(?:(?:[\s().\-/_\u2010-\u2015\u2212]|,(?=\d))*\d){8,}")
 
 _JSON_TYPES: Mapping[str, Callable[[Any], bool]] = {
     "string": lambda v: isinstance(v, str),
@@ -81,9 +90,23 @@ _JSON_TYPES: Mapping[str, Callable[[Any], bool]] = {
 }
 
 
-def _index_from_rows(rows: Sequence[Sequence[Any]]) -> CatalogIndex:
-    """Worker-thread job: the products of plain database rows, checked, then indexed."""
-    return CatalogIndex(product_from_row(row) for row in rows)
+def _index_from_rows(rows: Sequence[Sequence[Any]], tenant_id: int) -> CatalogIndex:
+    """Worker-thread job: the products of plain database rows, checked, then indexed. A
+    row that is no longer a valid product (saved before a rule was added) is left out,
+    so one bad row cannot stop search; the log gets their number, never their content."""
+    products: list[Product] = []
+    for row in rows:
+        try:
+            products.append(product_from_row(row))
+        except (TypeError, ValueError):
+            continue
+    if skipped := len(rows) - len(products):
+        logger.warning(
+            "tenant %s: %d stored products are not valid any more and are left out of search",
+            tenant_id,
+            skipped,
+        )
+    return CatalogIndex(products)
 
 
 class TenantScope:
@@ -157,7 +180,8 @@ class TenantScope:
         key = self._index_key()
         index = INDEX_CACHE.get(key)
         if index is None:
-            index = INDEX_CACHE.put(key, CatalogIndex(self._repo.list_products(self._tenant_id)))
+            rows = self._repo.product_rows(self._tenant_id)
+            index = INDEX_CACHE.put(key, _index_from_rows(rows, self._tenant_id))
         return index.search(query, limit)
 
     async def search_products_async(self, query: str, limit: int = DEFAULT_LIMIT) -> list[Product]:
@@ -169,7 +193,8 @@ class TenantScope:
         index = INDEX_CACHE.get(key)
         if index is None:
             rows = self._repo.product_rows(self._tenant_id)
-            index = INDEX_CACHE.put(key, await asyncio.to_thread(_index_from_rows, rows))
+            built = await asyncio.to_thread(_index_from_rows, rows, self._tenant_id)
+            index = INDEX_CACHE.put(key, built)
         return await asyncio.to_thread(index.search, query, limit)
 
     def get_products(self, skus: Iterable[str]) -> dict[str, Product]:
@@ -218,6 +243,7 @@ class TenantScope:
         customer_phone: str | None = None,
         note: str | None = None,
         now: datetime,
+        repeat_since: datetime | None = None,
     ) -> tuple[int, bool]:
         return self._repo.confirm_order_preview(
             self._tenant_id,
@@ -230,6 +256,7 @@ class TenantScope:
             customer_phone=customer_phone,
             note=note,
             confirmed_at=now,
+            repeat_since=repeat_since,
         )
 
 
@@ -429,29 +456,53 @@ def _input_problems(value: Any, schema: Mapping[str, Any]) -> list[str]:
     return problems
 
 
-def mask_phone_numbers(text: str) -> str:
+def mask_phone_numbers(text: str, *, code: bool = False) -> str:
     """``text`` with every phone-like run of 9 or more digits replaced by ``***`` and its
     last two digits: "Tel: +998 99 000 12 34" -> "Tel: ***34". Digits of any script count
-    (full-width, Arabic-Indic); shorter numbers such as prices or sizes are kept."""
+    (full-width, Arabic-Indic); shorter numbers such as prices or sizes are kept.
+
+    With ``code`` (``text`` is a product code, such as an order item's SKU), only
+    phone-shaped runs are masked: one that starts with "+", has exactly 9 digits, or is
+    998 and 9 digits. Barcodes (EAN-13: 13 digits) and 1C codes (often 11) stay readable.
+    """
 
     def mask(match: re.Match[str]) -> str:
-        digits = [str(unicodedata.decimal(char)) for char in match.group() if char.isdecimal()]
-        return "***" + "".join(digits[-2:])
+        run = match.group()
+        digits = "".join(str(unicodedata.decimal(char)) for char in run if char.isdecimal())
+        if code and not _phone_shaped(run, digits):
+            return run
+        return "***" + digits[-2:]
 
     return _PHONE_LIKE_RE.sub(mask, text)
 
 
-def _mask_phones(value: Any) -> Any:
-    """A copy of ``value`` with phone-like numbers masked in every string and number."""
+def _phone_shaped(run: str, digits: str) -> bool:
+    return (
+        run.startswith("+")
+        or len(digits) == 9
+        or (len(digits) == 12 and digits.startswith(_UZ_COUNTRY_CODE))
+    )
+
+
+def _mask_phones(value: Any, field: str = "") -> Any:
+    """A copy of ``value`` with phone-like numbers masked in every string and number.
+    ``field`` is where ``value`` sits in a tool input, such as "items[].sku": in a
+    product code field only phone-shaped numbers are masked (see
+    :func:`mask_phone_numbers`)."""
+    code = field in _CODE_FIELDS
     if isinstance(value, str):
-        return mask_phone_numbers(value)
+        return mask_phone_numbers(value, code=code)
     if isinstance(value, int | float) and not isinstance(value, bool):
-        masked = mask_phone_numbers(str(value))
+        masked = mask_phone_numbers(str(value), code=code)
         return value if masked == str(value) else masked
     if isinstance(value, dict):
-        return {_mask_phones(key): _mask_phones(item) for key, item in value.items()}
+        prefix = f"{field}." if field else ""
+        return {
+            _mask_phones(key): _mask_phones(item, f"{prefix}{key}" if isinstance(key, str) else "")
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        return [_mask_phones(item) for item in value]
+        return [_mask_phones(item, f"{field}[]") for item in value]
     return value
 
 

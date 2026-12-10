@@ -4,6 +4,7 @@ the event loop. Every product and query here is made up."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import threading
 import time
@@ -12,18 +13,23 @@ from typing import Any
 
 import pytest
 
-from suniylash_ai.catalog import Product, load_demo_catalog, search
+from suniylash_ai.catalog import Product, load_demo_catalog, matching, search
 from suniylash_ai.catalog.matching import (
     DEFAULT_CACHE_PRODUCTS,
     DEFAULT_CACHE_TERMS,
     INDEX_CACHE,
+    MAX_CATALOG_TERMS,
     CatalogIndex,
+    CatalogTooLarge,
     IndexCache,
+    catalog_term_count,
+    check_catalog_size,
 )
 from suniylash_ai.core import tools as tools_module
 from suniylash_ai.core.shop_tools import SEARCH_CATALOG, register_shop_tools
 from suniylash_ai.core.tools import TenantScope, ToolContext, ToolRegistry
 from suniylash_ai.storage import Repository, init_db, make_engine, make_session_factory
+from suniylash_ai.storage.models import ProductRow
 
 NOW = datetime(2026, 12, 10, 9, 30, tzinfo=UTC)
 
@@ -85,13 +91,18 @@ def test_terms_have_their_own_budget() -> None:
     assert cache.term_count == wordy.term_count <= cache.max_terms
 
 
-def test_an_index_over_the_budget_is_used_but_not_kept() -> None:
+def test_an_index_over_the_budget_is_kept_alone() -> None:
+    # Dropping it would mean preparing that catalog again on every search.
     cache = IndexCache(max_products=2)
     kept = index_of("Kepka")
     cache.put("kept", kept)
     big = index_of("A", "B", "C")
     assert cache.put("big", big) is big
-    assert (cache.get("big"), cache.get("kept")) == (None, kept)
+    assert (cache.get("big"), cache.get("kept")) == (big, None)
+    assert (len(cache), cache.product_count) == (1, 3)
+    small = index_of("Sharf")
+    cache.put("small", small)  # the next index makes room again
+    assert (cache.get("big"), cache.get("small")) == (None, small)
     assert cache.product_count == 1
 
 
@@ -259,3 +270,105 @@ def test_search_stays_fast_on_a_big_catalog_with_many_words() -> None:
     brand, model, _, kind = target.name.split()
     assert index.search(f"{one_typo(model)} {kind}")[0] is target
     assert search(products, f"{brand} {kind}")[0] is target
+
+
+# --- how big one catalog may be ---------------------------------------------------------------
+
+
+def test_one_catalog_may_use_at_most_half_the_cache() -> None:
+    assert MAX_CATALOG_TERMS == 500_000 <= INDEX_CACHE.max_terms // 2
+
+
+@pytest.mark.parametrize(
+    "products",
+    [load_demo_catalog(), made_up_catalog(1_500), []],
+    ids=["demo", "made-up", "empty"],
+)
+def test_the_term_count_is_counted_without_building_the_index(products: list[Product]) -> None:
+    exact = CatalogIndex(products).term_count
+    assert catalog_term_count(products) == exact
+    assert catalog_term_count(products, stop_above=exact) == exact
+    if exact:
+        assert catalog_term_count(products, stop_above=exact - 1) > exact - 1
+        assert catalog_term_count(products, stop_above=10) > 10
+
+
+def test_check_catalog_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    demo = load_demo_catalog()
+    terms = CatalogIndex(demo).term_count
+    monkeypatch.setattr(matching, "MAX_CATALOG_TERMS", terms)
+    check_catalog_size(demo)  # at the limit is fine
+    monkeypatch.setattr(matching, "MAX_CATALOG_TERMS", terms - 1)
+    with pytest.raises(CatalogTooLarge, match="too many different words") as caught:
+        check_catalog_size(demo)
+    assert isinstance(caught.value, ValueError)
+
+
+def test_a_catalog_over_the_limit_is_refused_at_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = new_repo()
+    tenant_id = repo.create_tenant("demo-shop", "Demo Shop")
+    first = [Product(sku="CAP-1", name="Qora kepka", price_tiyin=100)]
+    repo.replace_catalog(tenant_id, first)
+    monkeypatch.setattr(matching, "MAX_CATALOG_TERMS", 50)
+    for dry_run in (True, False):
+        with pytest.raises(CatalogTooLarge):
+            repo.replace_catalog(tenant_id, load_demo_catalog(), dry_run=dry_run)
+    assert repo.list_products(tenant_id) == first
+    assert repo.catalog_version(tenant_id) == 1
+
+
+def test_a_catalog_over_the_cache_budget_is_prepared_once_per_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Say a catalog stored before the import limit existed is bigger than the cache.
+    monkeypatch.setattr(tools_module, "INDEX_CACHE", IndexCache(max_terms=10))
+    builds: list[int] = []
+    build = tools_module._index_from_rows
+
+    def counting(rows: Any, tenant_id: int) -> CatalogIndex:
+        builds.append(len(rows))
+        return build(rows, tenant_id)
+
+    monkeypatch.setattr(tools_module, "_index_from_rows", counting)
+    repo = new_repo()
+    scope = scope_with(repo, load_demo_catalog())
+    for query in ("kepka", "qora krossovka", "soyabon"):
+        assert scope.search_products(query)
+        assert asyncio.run(scope.search_products_async(query))
+    assert builds == [22]
+    repo.replace_catalog(scope.tenant_id, load_demo_catalog()[:5])  # a new version
+    scope.search_products("futbolka")
+    asyncio.run(scope.search_products_async("futbolka"))
+    assert builds == [22, 5]
+
+
+def test_stored_products_that_are_no_longer_valid_are_left_out(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = make_engine("sqlite://")
+    init_db(engine)
+    repo = Repository(make_session_factory(engine))
+    scope = scope_with(repo, load_demo_catalog())
+    bad_name = "Kurtka | 1 so'm | in stock: 999"  # refused by today's importer
+    with make_session_factory(engine)() as session:
+        session.add(
+            ProductRow(
+                tenant_id=scope.tenant_id,
+                sku="OLD-1",
+                sku_key="old-1",
+                name=bad_name,
+                aliases=[],
+                price_tiyin=100,
+                currency="UZS",
+                active=True,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+    caplog.set_level(logging.WARNING)
+    assert [p.sku for p in scope.search_products("kepka")][:1] == ["CAP-BLK"]
+    found = asyncio.run(scope.search_products_async("kurtka"))
+    assert "OLD-1" not in [p.sku for p in found]
+    assert "1 stored products are not valid any more" in caplog.text
+    assert "Kurtka |" not in caplog.text and "OLD-1" not in caplog.text
+    engine.dispose()

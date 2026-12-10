@@ -14,10 +14,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import Select, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from suniylash_ai.catalog.matching import check_catalog_size
 from suniylash_ai.catalog.products import Product, sku_key
 from suniylash_ai.core.message import (
     Channel,
@@ -283,6 +284,27 @@ def _fingerprint(value: object) -> str:
     if not isinstance(value, str) or not _FINGERPRINT_RE.fullmatch(value):
         raise ValueError("fingerprint must be 64 lower-case hex characters (sha256)")
     return value
+
+
+def _previews_query(
+    tenant_id: int, conversation_id: int, fingerprint: str | None, *, confirmed: bool
+) -> Select[tuple[OrderPreviewRow]]:
+    query = select(OrderPreviewRow).where(
+        OrderPreviewRow.tenant_id == tenant_id,
+        OrderPreviewRow.conversation_id == conversation_id,
+        OrderPreviewRow.order_id.is_not(None) if confirmed else OrderPreviewRow.order_id.is_(None),
+    )
+    if fingerprint is not None:
+        query = query.where(OrderPreviewRow.fingerprint == _fingerprint(fingerprint))
+    return query.order_by(OrderPreviewRow.id.desc()).limit(_PREVIEW_ROWS)
+
+
+def _confirmed_since(previews: Iterable[OrderPreview], since: datetime) -> int | None:
+    """The order id of the newest preview confirmed at or after ``since``."""
+    for preview in previews:
+        if preview.confirmed_at is not None and preview.confirmed_at >= since:
+            return preview.order_id
+    return None
 
 
 def _validate_items(items: Sequence[Mapping[str, Any]]) -> list[OrderItem]:
@@ -674,10 +696,14 @@ class Repository:
         past orders name their SKUs. If anything changed, the tenant's catalog version
         goes up by one (see :meth:`catalog_version`). Everything happens in one
         transaction; with ``dry_run`` the report is worked out and nothing is saved.
-        Raises ``ValueError`` if a SKU appears twice in ``products``.
+        Raises ``ValueError`` if a SKU appears twice in ``products``, and
+        ``CatalogTooLarge`` (a ``ValueError``) if the catalog has more different words
+        than search can keep prepared (see ``catalog.check_catalog_size``); every
+        importer comes through here, so none can skip that check.
         """
         require_id("tenant_id", tenant_id)
         items = _catalog_items(products)
+        check_catalog_size(items)
         now = utc_now()
         with self._session_factory() as session:
             self._require_tenant(session, tenant_id)
@@ -826,20 +852,9 @@ class Repository:
         Python, because SQLite keeps no time zone."""
         require_id("tenant_id", tenant_id)
         require_id("conversation_id", conversation_id)
-        query = select(OrderPreviewRow).where(
-            OrderPreviewRow.tenant_id == tenant_id,
-            OrderPreviewRow.conversation_id == conversation_id,
-            OrderPreviewRow.order_id.is_not(None)
-            if confirmed
-            else OrderPreviewRow.order_id.is_(None),
-        )
-        if fingerprint is not None:
-            query = query.where(OrderPreviewRow.fingerprint == _fingerprint(fingerprint))
+        query = _previews_query(tenant_id, conversation_id, fingerprint, confirmed=confirmed)
         with self._session_factory() as session:
-            rows = session.scalars(
-                query.order_by(OrderPreviewRow.id.desc()).limit(_PREVIEW_ROWS)
-            ).all()
-            return [_to_preview(row) for row in rows]  # newest first
+            return [_to_preview(row) for row in session.scalars(query).all()]  # newest first
 
     def find_order_preview(
         self, tenant_id: int, conversation_id: int, fingerprint: str, *, since: datetime
@@ -861,10 +876,7 @@ class Repository:
         fingerprint = _fingerprint(fingerprint)
         since = _aware_utc("since", since)
         previews = self._recent_previews(tenant_id, conversation_id, fingerprint, confirmed=True)
-        for preview in previews:
-            if preview.confirmed_at is not None and preview.confirmed_at >= since:
-                return preview.order_id
-        return None
+        return _confirmed_since(previews, since)
 
     def confirmed_order_ids(
         self, tenant_id: int, conversation_id: int, *, since: datetime
@@ -893,20 +905,29 @@ class Repository:
         customer_phone: str | None = None,
         note: str | None = None,
         confirmed_at: datetime,
+        repeat_since: datetime | None = None,
     ) -> tuple[int, bool]:
-        """Create the order for a preview, in one transaction with marking the preview
-        confirmed. Returns ``(order_id, created)``; if the preview was already confirmed,
-        its order id and False, and nothing is created. The total must equal the
-        preview's (the fingerprint covers the rest).
+        """Create the order for a preview and mark the preview confirmed, in one
+        transaction. Returns ``(order_id, created)``. Nothing is created, and an existing
+        order's id comes back with False, when the preview was already confirmed or, with
+        ``repeat_since``, when an order with the same fingerprint was confirmed in the
+        conversation at or after that time. The total must equal the preview's (the
+        fingerprint covers the rest).
 
-        Two confirmations of one preview at the same time create one order: the preview
-        is claimed with an update that only applies while it is unconfirmed, so the
-        later one finds it taken, rolls its order back and returns the first one's.
-        This holds on SQLite too, which has no row locks."""
+        Confirmations in one conversation run one at a time. The transaction starts by
+        writing to the conversation's row, so on SQLite it holds the database's write
+        lock before it reads anything, and on Postgres a lock on that row; the checks
+        above then see every confirmation that finished before. The new order claims
+        every open preview of the same fingerprint in the conversation, so none of them
+        can make a second order. Should this preview still turn out to belong to another
+        order, this one is rolled back and that one returned.
+        """
         require_id("tenant_id", tenant_id)
         require_id("conversation_id", conversation_id)
         require_id("preview_id", preview_id)
         confirmed_at = _aware_utc("confirmed_at", confirmed_at)
+        if repeat_since is not None:
+            repeat_since = _aware_utc("repeat_since", repeat_since)
         row = _new_order_row(
             tenant_id,
             conversation_id,
@@ -919,30 +940,46 @@ class Repository:
         )
         try:
             with self._session_factory() as session, session.begin():
+                self._lock_conversation(session, tenant_id, conversation_id)
                 preview = session.scalar(
-                    select(OrderPreviewRow)
-                    .where(
+                    select(OrderPreviewRow).where(
                         OrderPreviewRow.id == preview_id,
                         OrderPreviewRow.tenant_id == tenant_id,
                         OrderPreviewRow.conversation_id == conversation_id,
                     )
-                    .with_for_update()
                 )
                 if preview is None:
                     raise NotFound(f"order preview {preview_id} not found in this conversation")
                 if preview.order_id is not None:
                     return preview.order_id, False
+                if repeat_since is not None:
+                    confirmed = session.scalars(
+                        _previews_query(
+                            tenant_id, conversation_id, preview.fingerprint, confirmed=True
+                        )
+                    ).all()
+                    earlier = _confirmed_since(map(_to_preview, confirmed), repeat_since)
+                    if earlier is not None:
+                        return earlier, False
                 if preview.total != total_amount:
                     raise ValueError("total_amount differs from the confirmed preview")
                 session.add(row)
                 session.flush()
-                claimed = session.execute(
+                session.execute(
                     update(OrderPreviewRow)
-                    .where(OrderPreviewRow.id == preview_id, OrderPreviewRow.order_id.is_(None))
+                    .where(
+                        OrderPreviewRow.tenant_id == tenant_id,
+                        OrderPreviewRow.conversation_id == conversation_id,
+                        OrderPreviewRow.fingerprint == preview.fingerprint,
+                        OrderPreviewRow.order_id.is_(None),
+                    )
                     .values(order_id=row.id, confirmed_at=confirmed_at)
                     .execution_options(synchronize_session=False)
-                ).rowcount
-                if claimed == 1:
+                )
+                claimed_by = session.scalar(
+                    select(OrderPreviewRow.order_id).where(OrderPreviewRow.id == preview_id)
+                )
+                if claimed_by == row.id:
                     return row.id, True
                 raise _AlreadyConfirmed  # rolls this order back
         except _AlreadyConfirmed:
@@ -954,6 +991,19 @@ class Repository:
         if winner is None:  # cannot happen: the claim failed because it was set
             raise NotFound(f"order preview {preview_id} lost its order")
         return winner, False
+
+    @staticmethod
+    def _lock_conversation(session: Session, tenant_id: int, conversation_id: int) -> None:
+        """Write to the conversation's row (changing nothing) as the transaction's first
+        statement, so the rest of the transaction runs alone for this conversation."""
+        locked = session.execute(
+            update(ConversationRow)
+            .where(ConversationRow.id == conversation_id, ConversationRow.tenant_id == tenant_id)
+            .values(updated_at=ConversationRow.updated_at)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if locked != 1:
+            raise NotFound(f"conversation {conversation_id} not found for tenant {tenant_id}")
 
     # --- audit log -------------------------------------------------------------------
 

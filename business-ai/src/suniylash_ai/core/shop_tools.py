@@ -16,8 +16,10 @@ Safety rules:
     exists (nothing changed since: items, prices, details) and the customer has written
     since that preview (their answer), so the model cannot confirm on their behalf in
     the same turn. Otherwise it returns the fresh summary to show, again as a preview.
-  * An order already created from the same fingerprint in the conversation (in the last
-    24 hours) is never created again: the call returns its number instead.
+  * An order already created from the same fingerprint in the conversation in the last
+    3 hours is not created again: the call returns its number instead (a repeated "yes",
+    or two confirmations at once). A separate order with the same items and details in
+    that time goes to a person; after it, it is an ordinary new order (bread every day).
 - Every problem the model can fix (unknown SKU, too few in stock, bad phone number, ...)
   comes back as one ``is_error`` result that lists them all with what to do next.
 - The audit log never holds a customer's full phone number: :func:`redact_order_input`
@@ -60,9 +62,13 @@ MAX_QUANTITY = 100
 MAX_ORDER_LINES = 20
 MAX_ADDRESS_LENGTH = 500
 MAX_NOTE_LENGTH = 1000
-# An order with the same fingerprint in the same conversation within this time is the
-# same order: it is never created twice.
-ORDER_REPEAT_WINDOW = timedelta(hours=24)
+# The same order (same fingerprint) confirmed again in a conversation within this time is
+# a repeated "yes", not a new order: its number is returned and nothing is created. Later
+# it is a new order, as with bread or lunch ordered every day.
+ORDER_REPEAT_WINDOW = timedelta(hours=3)
+# Orders this recent are named in every new summary, so that the model offers a person for
+# a change or a cancellation instead of ordering again.
+ORDER_HINT_WINDOW = timedelta(hours=24)
 # How long a summary the customer was shown can still be confirmed.
 PREVIEW_VALID_FOR = timedelta(hours=24)
 UZ_COUNTRY_CODE = "998"
@@ -361,7 +367,8 @@ def _already_exists(order_id: int) -> ToolResult:
     return ToolResult(
         f"Order #{order_id} already exists with exactly these items and details, so no new "
         f"order was created. Give the customer the order number #{order_id}. If they want "
-        f"to change or cancel it, call {HANDOFF_TOOL_NAME}."
+        f"to change or cancel it, or want another, separate order with the same items and "
+        f"details, call {HANDOFF_TOOL_NAME}."
     )
 
 
@@ -408,15 +415,22 @@ def _create_order(tool_input: dict[str, Any], ctx: ToolContext) -> ToolResult:
     summary = _summary(lines, total, name, phone, address, note)
     fingerprint = order_fingerprint(lines, name, phone, address, note)
     scope, now = ctx.scope, ctx.now
-    existing = scope.find_confirmed_order(fingerprint, since=now - ORDER_REPEAT_WINDOW)
+    repeat_since = now - ORDER_REPEAT_WINDOW
+    existing = scope.find_confirmed_order(fingerprint, since=repeat_since)
     if existing is not None:
         return _already_exists(existing)
-    orders_in_chat = scope.confirmed_order_ids(since=now - ORDER_REPEAT_WINDOW)
+    orders_in_chat = scope.confirmed_order_ids(since=now - ORDER_HINT_WINDOW)
     if tool_input["confirmed"] is not True:
         _save_preview(ctx, fingerprint, total, now)
         return _preview(_NOT_CONFIRMED, summary, orders_in_chat)
     preview = scope.find_order_preview(fingerprint, since=now - PREVIEW_VALID_FOR)
-    if preview is None:  # never shown, or the order changed since: show this one first
+    if preview is None:
+        # A confirmation running at the same moment may have just created this order and
+        # claimed its summary: then its number is the answer, not a fresh summary.
+        existing = scope.find_confirmed_order(fingerprint, since=repeat_since)
+        if existing is not None:
+            return _already_exists(existing)
+        # Never shown, or the order changed since: show this one first.
         _save_preview(ctx, fingerprint, total, now)
         return _preview(_NOT_SEEN, summary, orders_in_chat)
     latest = scope.latest_customer_message_id()
@@ -442,6 +456,7 @@ def _create_order(tool_input: dict[str, Any], ctx: ToolContext) -> ToolResult:
         customer_phone=phone,
         note=_order_note(address, note),
         now=now,
+        repeat_since=repeat_since,
     )
     if not created:
         return _already_exists(order_id)
@@ -464,8 +479,10 @@ ORDER_TOOL = Tool(
         "the total, marked as an error so it is never taken for a placed order. Show that "
         "summary and total to the customer and ask them to confirm. Only after they reply "
         "and clearly say yes, call it again with the same details and confirmed=true; it "
-        "returns the order number. It never creates the same order twice; to change or "
-        "cancel an order that has a number, call handoff_to_human."
+        "returns the order number. Confirming the same order again soon after returns its "
+        "number instead of a second order. To change or cancel an order that has a number, "
+        "or if the customer wants another, separate order with the same items and details, "
+        "call handoff_to_human."
     ),
     input_schema={
         "type": "object",

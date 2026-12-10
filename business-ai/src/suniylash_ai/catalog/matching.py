@@ -103,6 +103,10 @@ MAX_FUZZY_WORDS = 8
 # cache to about 250 MB however its catalogs look.
 DEFAULT_CACHE_PRODUCTS = 200_000
 DEFAULT_CACHE_TERMS = 1_000_000
+# The most words and stems one catalog may have (CatalogIndex.term_count): half the
+# cache's word budget, so every catalog that can be imported is prepared once per version
+# and kept next to others. Repository.replace_catalog refuses a bigger one.
+MAX_CATALOG_TERMS = DEFAULT_CACHE_TERMS // 2
 
 # Scores of one word match (step 4).
 EXACT = 1.0
@@ -950,8 +954,10 @@ class CatalogIndex:
 
 class IndexCache:
     """Built :class:`CatalogIndex` objects by key, least recently used out first, holding
-    at most ``max_products`` products and ``max_terms`` catalog words and stems in total
-    (an index bigger than that is used but not kept). Safe to use from several threads."""
+    at most ``max_products`` products and ``max_terms`` catalog words and stems in total.
+    The newest index is always kept, even one that alone is over the budget (it is then
+    the only one), so no catalog is prepared again on every search. Safe to use from
+    several threads."""
 
     def __init__(
         self, max_products: int = DEFAULT_CACHE_PRODUCTS, max_terms: int = DEFAULT_CACHE_TERMS
@@ -974,8 +980,8 @@ class IndexCache:
             return index
 
     def put(self, key: Hashable, index: CatalogIndex) -> CatalogIndex:
-        """Keep ``index`` under ``key`` (evicting the least recently used ones to stay in
-        the budget) and return it."""
+        """Keep ``index`` under ``key`` and return it. While the cache is over its
+        budget, the least recently used other indexes are dropped; never this one."""
         if not isinstance(index, CatalogIndex):
             raise TypeError("index must be a CatalogIndex")
         with self._lock:
@@ -983,13 +989,13 @@ class IndexCache:
             if old is not None:
                 self._products -= len(old)
                 self._terms -= old.term_count
-            if len(index) > self.max_products or index.term_count > self.max_terms:
-                return index
             self._indexes[key] = index
             self._products += len(index)
             self._terms += index.term_count
-            while self._products > self.max_products or self._terms > self.max_terms:
-                _, evicted = self._indexes.popitem(last=False)
+            while len(self._indexes) > 1 and (
+                self._products > self.max_products or self._terms > self.max_terms
+            ):
+                _, evicted = self._indexes.popitem(last=False)  # the newest is last
                 self._products -= len(evicted)
                 self._terms -= evicted.term_count
             return index
@@ -1021,6 +1027,43 @@ class IndexCache:
 INDEX_CACHE = IndexCache()
 
 
+class CatalogTooLarge(ValueError):
+    """A catalog has more different words than search can keep prepared."""
+
+
+def catalog_term_count(products: Iterable[Product], stop_above: int | None = None) -> int:
+    """The :attr:`CatalogIndex.term_count` an index of ``products`` would have, counted
+    without building the index. With ``stop_above``, counting stops as soon as the count
+    is over it, and the result is then just some number above it."""
+    skeletons: set[str] = set()
+    for product in products:
+        skeletons.update(_entry(product).words)
+        if stop_above is not None and len(skeletons) > stop_above:
+            return len(skeletons)
+    stems: set[str] = set()
+    short_stems: set[str] = set()
+    for skeleton in skeletons:
+        word = _analyse_word(skeleton)
+        stems.update(word.stems)
+        short_stems.update(word.short_stems)
+        if stop_above is not None and len(skeletons) + len(stems) + len(short_stems) > stop_above:
+            break
+    return len(skeletons) + len(stems) + len(short_stems)
+
+
+def check_catalog_size(products: Iterable[Product]) -> None:
+    """Raise :class:`CatalogTooLarge` if ``products`` have more different words and word
+    forms than :data:`MAX_CATALOG_TERMS`, so search could not keep the catalog prepared.
+    Every import goes through it (``Repository.replace_catalog``)."""
+    limit = MAX_CATALOG_TERMS
+    if catalog_term_count(products, stop_above=limit) > limit:
+        raise CatalogTooLarge(
+            f"the catalog has too many different words for search (more than {limit:,} "
+            "words and word forms). Keep names and aliases to the words customers use, "
+            "or split the catalog."
+        )
+
+
 def search(products: Sequence[Product], query: str, limit: int = DEFAULT_LIMIT) -> list[Product]:
     """The products of ``products`` that ``query`` is about, best match first.
 
@@ -1047,9 +1090,13 @@ __all__ = [
     "DEFAULT_CACHE_TERMS",
     "DEFAULT_LIMIT",
     "INDEX_CACHE",
+    "MAX_CATALOG_TERMS",
     "MAX_FUZZY_WORDS",
     "MAX_QUERY_CHARACTERS",
     "CatalogIndex",
+    "CatalogTooLarge",
     "IndexCache",
+    "catalog_term_count",
+    "check_catalog_size",
     "search",
 ]

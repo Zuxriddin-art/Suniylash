@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,8 +33,8 @@ from suniylash_ai.core.shop_tools import (
     redact_order_input,
     register_shop_tools,
 )
-from suniylash_ai.core.tools import Tool, ToolContext, ToolRegistry, ToolResult
-from suniylash_ai.storage import Repository
+from suniylash_ai.core.tools import TenantScope, Tool, ToolContext, ToolRegistry, ToolResult
+from suniylash_ai.storage import Repository, init_db, make_engine, make_session_factory
 from suniylash_ai.storage.repo import MAX_TOTAL_AMOUNT
 
 NOW = datetime(2026, 12, 10, 9, 30, tzinfo=UTC)
@@ -418,7 +421,8 @@ def test_a_repeated_confirm_gives_one_order_and_the_same_number(
     assert again == ToolResult(
         f"Order #{order.id} already exists with exactly these items and details, so no new "
         f"order was created. Give the customer the order number #{order.id}. If they want "
-        "to change or cancel it, call handoff_to_human."
+        "to change or cancel it, or want another, separate order with the same items and "
+        "details, call handoff_to_human."
     )
     customer_says(repo, ctx, "Buyurtma berdimmi?")
     third, _ = call(registry, ctx, CREATE_ORDER, order_input())
@@ -499,14 +503,59 @@ def test_a_stale_preview_cannot_be_confirmed(
     assert orders(ctx) == []
 
 
-def test_the_same_order_a_day_later_is_a_new_order(
-    registry: ToolRegistry, ctx: ToolContext, repo: Repository
+@pytest.mark.parametrize("minutes", [10, 2 * 60 + 59])
+def test_the_same_order_confirmed_again_soon_after_is_the_same_order(
+    registry: ToolRegistry, ctx: ToolContext, repo: Repository, minutes: int
 ) -> None:
     place_order(registry, ctx, repo, order_input())
-    next_day = later(repo, ctx, 25)
-    result, _ = place_order(registry, next_day, repo, order_input())
+    (order,) = orders(ctx)
+    customer_says(repo, ctx, "Ha, tasdiqlayman!")
+    result, _ = call(registry, later(repo, ctx, minutes / 60), CREATE_ORDER, order_input())
     assert result.is_error is False
-    assert len(orders(ctx)) == 2
+    assert result.content.startswith(f"Order #{order.id} already exists")
+    assert [o.id for o in orders(ctx)] == [order.id]
+
+
+@pytest.mark.parametrize(("minutes", "hint"), [(3 * 60 + 1, True), (25 * 60, False)])
+def test_the_same_order_after_three_hours_is_a_new_order(
+    registry: ToolRegistry, ctx: ToolContext, repo: Repository, minutes: int, hint: bool
+) -> None:
+    # Bread or lunch ordered again later the same day, or the next day.
+    place_order(registry, ctx, repo, order_input())
+    (first,) = orders(ctx)
+    customer_says(repo, ctx, "Yana o'shandan, iltimos")
+    then = later(repo, ctx, minutes / 60)
+    summary, _ = call(registry, then, CREATE_ORDER, order_input())
+    assert summary.is_error is True
+    assert summary.content.startswith("Order not created: the customer has not confirmed")
+    # Within a day the summary still names the earlier order, so a change goes to a person.
+    assert (f"This chat already has order #{first.id}." in summary.content) is hint
+    customer_says(repo, ctx, "Ha")
+    result, _ = call(registry, then, CREATE_ORDER, order_input())
+    assert result.is_error is False
+    second = orders(ctx)[-1]
+    assert result.content.startswith(f"Order #{second.id} created.")
+    assert [o.id for o in orders(ctx)] == [first.id, second.id]
+
+
+@pytest.mark.parametrize(
+    ("shown", "confirmed"),
+    [("TSHIRT-WHT-M", "TSHIRT-BLK-L"), ("SNEAKER-WHT-42", "SNEAKER-BLK-40")],
+)
+def test_confirming_another_product_at_the_same_price_creates_nothing(
+    registry: ToolRegistry, ctx: ToolContext, repo: Repository, shown: str, confirmed: str
+) -> None:
+    # Both products cost the same and are in stock, so only the SKU tells them apart.
+    restocked = [replace(p, stock=5) if p.stock == 0 else p for p in load_demo_catalog()]
+    repo.replace_catalog(ctx.tenant_id, restocked)
+    prices = {p.sku: p.price_tiyin for p in restocked}
+    assert prices[shown] == prices[confirmed]
+    call(registry, ctx, CREATE_ORDER, order_input([{"sku": shown, "quantity": 1}], confirmed=False))
+    customer_says(repo, ctx)
+    result, _ = call(registry, ctx, CREATE_ORDER, order_input([{"sku": confirmed, "quantity": 1}]))
+    assert result.is_error is True
+    assert "has not confirmed this exact order" in result.content
+    assert orders(ctx) == []
 
 
 def test_fingerprint() -> None:
@@ -804,6 +853,16 @@ def test_a_phone_in_the_customer_name_is_masked(registry: ToolRegistry, ctx: Too
     assert no_full_phone(audit)
 
 
+def test_a_barcode_sku_stays_readable_in_the_audit(
+    registry: ToolRegistry, ctx: ToolContext
+) -> None:
+    tool_input = order_input(items=[{"sku": "4780000123456", "quantity": 1}])
+    result, audit = call(registry, ctx, CREATE_ORDER, tool_input)
+    assert result.is_error is True  # no such SKU in the demo catalog
+    assert audit["input"]["items"] == [{"sku": "4780000123456", "quantity": 1}]
+    assert audit["input"]["customer_phone"] == "+998 ** *** ** 34"
+
+
 def test_a_phone_in_an_items_sku_is_masked(registry: ToolRegistry, ctx: ToolContext) -> None:
     tool_input = order_input(items=[{"sku": "+998 99 000 12 34", "quantity": 1}])
     result, audit = call(registry, ctx, CREATE_ORDER, tool_input)
@@ -885,3 +944,136 @@ def test_tool_definitions_are_deterministic(registry: ToolRegistry) -> None:
     register_shop_tools(other)
     assert json.dumps(other.definitions(reversed(ENABLED)), ensure_ascii=False) == first
     assert [d["name"] for d in registry.definitions(ENABLED)] == [CREATE_ORDER, SEARCH_CATALOG]
+
+
+# --- create_order: two "yes" turns at the same time -------------------------------------------
+
+
+class PausingScope(TenantScope):
+    """A turn that stops after one of its checks while another turn runs to the end."""
+
+    __slots__ = ("_meanwhile", "_pause_after")
+
+    def __init__(
+        self, ctx: ToolContext, repo: Repository, pause_after: str, meanwhile: Any
+    ) -> None:
+        super().__init__(repo, ctx.tenant_id, ctx.conversation_id)
+        self._pause_after = pause_after
+        self._meanwhile = meanwhile
+
+    def _pause(self, name: str) -> None:
+        if name == self._pause_after and self._meanwhile is not None:
+            meanwhile, self._meanwhile = self._meanwhile, None
+            meanwhile()
+
+    def find_confirmed_order(self, fingerprint: str, *, since: datetime) -> int | None:
+        found = super().find_confirmed_order(fingerprint, since=since)
+        self._pause("find_confirmed_order")
+        return found
+
+    def find_order_preview(self, fingerprint: str, *, since: datetime) -> Any:
+        found = super().find_order_preview(fingerprint, since=since)
+        self._pause("find_order_preview")
+        return found
+
+
+@pytest.mark.parametrize("pause_after", ["find_confirmed_order", "find_order_preview"])
+def test_a_yes_racing_another_yes_names_the_same_order(
+    registry: ToolRegistry, ctx: ToolContext, repo: Repository, pause_after: str
+) -> None:
+    # The summary was shown twice (two open previews of one order), then two "yes" turns
+    # run at once: A goes all the way through while B waits after one of its checks.
+    call(registry, ctx, CREATE_ORDER, order_input(confirmed=False))
+    customer_says(repo, ctx, "Yana bir marta ko'rsating")
+    call(registry, ctx, CREATE_ORDER, order_input(confirmed=False))
+    customer_says(repo, ctx, "Ha")
+    customer_says(repo, ctx, "Ha, ha")
+    replies: dict[str, ToolResult] = {}
+
+    def turn_a() -> None:  # on its own thread: B's turn has an event loop running
+        def run_turn() -> None:
+            turn = ToolContext.for_conversation(repo, ctx.tenant_id, ctx.conversation_id, ctx.now)
+            replies["a"], _ = call(registry, turn, CREATE_ORDER, order_input())
+
+        thread = threading.Thread(target=run_turn)
+        thread.start()
+        thread.join()
+
+    scope = PausingScope(ctx, repo, pause_after, turn_a)
+    turn_b = ToolContext(ctx.tenant_id, ctx.conversation_id, scope, ctx.now)
+    replies["b"], _ = call(registry, turn_b, CREATE_ORDER, order_input())
+
+    (order,) = orders(ctx)
+    assert replies["a"].content.startswith(f"Order #{order.id} created.")
+    assert replies["b"].content.startswith(f"Order #{order.id} already exists")
+    assert replies["b"].is_error is False
+
+
+def race_two_yes_turns(
+    repo: Repository, registry: ToolRegistry, tenant_id: int, user: str, summaries: int
+) -> tuple[list[str], list[Any]]:
+    """One customer's order summary shown ``summaries`` times, then two confirmations
+    started at the same moment from two threads. Returns the replies and the orders."""
+
+    def say(text: str) -> None:
+        repo.store_message(
+            Message(
+                tenant_id=tenant_id,
+                channel=Channel.TELEGRAM,
+                external_user_id=user,
+                role=Role.CUSTOMER,
+                text=text,
+            )
+        )
+
+    say("Kepka olmoqchiman")
+    conversation_id = repo.get_or_create_conversation(tenant_id, "telegram", user).id
+    shown = ToolContext.for_conversation(repo, tenant_id, conversation_id, NOW)
+    for _ in range(summaries):
+        call(registry, shown, CREATE_ORDER, order_input(confirmed=False))
+        say("Ha")
+    barrier = threading.Barrier(2)
+    replies: list[str] = []
+    errors: list[BaseException] = []
+
+    def turn() -> None:
+        try:
+            turn_ctx = ToolContext.for_conversation(repo, tenant_id, conversation_id, NOW)
+            barrier.wait()
+            result, _ = call(registry, turn_ctx, CREATE_ORDER, order_input())
+            replies.append(result.content)
+        except BaseException as exc:  # re-raised below, on the test's thread
+            errors.append(exc)
+
+    threads = [threading.Thread(target=turn) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
+    made = [o for o in repo.list_orders(tenant_id) if o.conversation_id == conversation_id]
+    return replies, made
+
+
+def test_two_yes_turns_at_the_same_moment_make_one_order(tmp_path: Path) -> None:
+    engine = make_engine(f"sqlite:///{tmp_path / 'race.db'}")  # a connection per thread
+    init_db(engine)
+    try:
+        repo = Repository(make_session_factory(engine))
+        tenant_id = repo.create_tenant("demo-shop", "Demo Shop")
+        repo.replace_catalog(tenant_id, load_demo_catalog())
+        registry = ToolRegistry()
+        register_shop_tools(registry)
+        for run_number in range(20):
+            replies, made = race_two_yes_turns(
+                repo, registry, tenant_id, f"tg-race-{run_number}", 1 + run_number % 2
+            )
+            assert len(made) == 1, run_number
+            number = made[0].id
+            assert sorted(reply.split(" with ")[0].split("\n")[0] for reply in replies) == [
+                f"Order #{number} already exists",
+                f"Order #{number} created.",
+            ], run_number
+    finally:
+        engine.dispose()

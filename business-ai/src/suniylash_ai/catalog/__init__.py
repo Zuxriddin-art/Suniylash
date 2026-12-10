@@ -20,7 +20,13 @@ from suniylash_ai.catalog.csv_import import (
     CatalogIssue,
     parse_catalog_csv,
 )
-from suniylash_ai.catalog.matching import DEFAULT_LIMIT, search
+from suniylash_ai.catalog.matching import (
+    DEFAULT_LIMIT,
+    MAX_CATALOG_TERMS,
+    CatalogTooLarge,
+    check_catalog_size,
+    search,
+)
 from suniylash_ai.catalog.products import (
     CURRENCY,
     TIYIN_PER_SOM,
@@ -40,11 +46,14 @@ __all__ = [
     "COLUMNS",
     "CURRENCY",
     "DEFAULT_LIMIT",
+    "MAX_CATALOG_TERMS",
     "REQUIRED_COLUMNS",
     "TIYIN_PER_SOM",
     "CatalogError",
     "CatalogIssue",
+    "CatalogTooLarge",
     "Product",
+    "check_catalog_size",
     "format_som",
     "load_demo_catalog",
     "parse_catalog_csv",

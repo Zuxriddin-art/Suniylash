@@ -121,7 +121,9 @@ that short summary with the total and ask them to confirm it. Call {order_tool} 
 confirmed set to true only after the customer clearly says yes, then give them the order \
 number. Never work out prices or totals yourself, and never say an order is placed before \
 {order_tool} has returned its number. If the customer wants to change or cancel an order \
-that already has a number, do not create another order; call the {handoff_tool} tool."""
+that already has a number, do not create another order; call the {handoff_tool} tool. If \
+they want another, separate order with the same items and details, call the \
+{handoff_tool} tool as well."""
 
 _RULES_BY_VERSION: Mapping[str, str] = MappingProxyType(
     {"v1": _RULES_V1, "v2": _RULES_V2, "v3": _RULES_V3}

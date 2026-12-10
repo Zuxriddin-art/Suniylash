@@ -372,3 +372,51 @@ def test_two_confirmations_at_once_create_one_order(engine: Engine) -> None:
     assert late == (first_id, False)
     assert [order.id for order in repo.list_orders(shop)] == [first_id]
     assert repo.find_confirmed_order(shop, conv, fp(), since=T0) == first_id
+
+
+def test_two_open_previews_of_one_order_make_one_order(repo: Repository, shop: int) -> None:
+    # QA's interleaving: the summary was shown twice. Turn B finds no order yet, turn A
+    # confirms the newer summary, then B goes on with the older one.
+    conv = conversation(repo, shop)
+    older = preview(repo, shop, conv, at=T0)
+    newer = preview(repo, shop, conv, at=T0 + timedelta(minutes=1))
+    since = T0 - timedelta(hours=3)
+    assert repo.find_confirmed_order(shop, conv, fp(), since=since) is None  # B's check
+    assert repo.find_order_preview(shop, conv, fp(), since=since) == newer  # A's summary
+    order_id, created = confirm(repo, shop, conv, newer.id, repeat_since=since)
+    assert created is True
+    # A's order took every open summary of the same order with it ...
+    assert repo.find_order_preview(shop, conv, fp(), since=since) is None
+    # ... so B's older one names A's order, with or without the repeat check.
+    assert confirm(repo, shop, conv, older.id, repeat_since=since) == (order_id, False)
+    assert confirm(repo, shop, conv, older.id) == (order_id, False)
+    assert [order.id for order in repo.list_orders(shop)] == [order_id]
+
+
+def test_a_confirmed_order_inside_the_repeat_window_is_returned(
+    repo: Repository, shop: int
+) -> None:
+    conv = conversation(repo, shop)
+    first = preview(repo, shop, conv, at=T0)
+    order_id, _ = confirm(repo, shop, conv, first.id, confirmed_at=T0)
+    # A new summary of the same order, saved later (as after the repeat window).
+    second = preview(repo, shop, conv, at=T0 + timedelta(hours=4))
+    later = T0 + timedelta(hours=4, minutes=5)
+    inside = later - timedelta(hours=5)
+    assert confirm(repo, shop, conv, second.id, repeat_since=inside, confirmed_at=later) == (
+        order_id,
+        False,
+    )
+    assert repo.find_order_preview(shop, conv, fp(), since=T0) == second  # still open
+    outside = later - timedelta(hours=3)
+    new_id, created = confirm(repo, shop, conv, second.id, repeat_since=outside, confirmed_at=later)
+    assert created is True and new_id != order_id
+    assert [order.id for order in repo.list_orders(shop)] == [order_id, new_id]
+
+
+def test_repeat_since_must_be_timezone_aware(repo: Repository, shop: int) -> None:
+    conv = conversation(repo, shop)
+    saved = preview(repo, shop, conv)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        confirm(repo, shop, conv, saved.id, repeat_since=datetime(2026, 12, 1, 7, 0))
+    assert repo.list_orders(shop) == []
