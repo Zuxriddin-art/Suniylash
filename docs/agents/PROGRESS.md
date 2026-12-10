@@ -13,6 +13,15 @@ Each run appends one entry at the top, newest first:
 
 ---
 
+## 2026-12-10 11:40 UTC — B3 Language detection
+- Founder merged #1, #2, #3 (B1, B2 now done). CI and the Pages deploy on `main` passed.
+- Did: `core/language.py`: rule-based, offline detector for uz-Latin, uz-Cyrillic, ru, en and mixed Uzbek–Russian, including Russian typed in Latin letters. It returns the language, a confidence and the language to reply in. `previous_reply` keeps a conversation's language on short messages ("ok", 👍) and never raises; a single "thanks"/"Rahmat" does not flip the reply language. Hardened against zero-width characters, combining marks, Latin/Cyrillic look-alikes and huge pastes (9.6 MB in 30 ms).
+- Process: the first ai-engineer attempt stalled while planning (no code after 30 min) and was stopped. The redo split the work: one engineer built the detector, another wrote a 30-phrase held-out exam in `business-ai/evals/` that the detector engineer never saw. qa-security first returned FAIL (a crash for B4 after a 👍 or a mixed message; rule tests too weak); all 16 findings fixed.
+- PR: pending
+- Tests: passed locally on Python 3.12.3 and 3.13.18 — ruff clean, pytest 644 passed (114 sample phrases at 100%, 110 rule-level cases; deleting any of the 156 rules fails a test). Held-out eval 28/30 = 93% (gate 85%); both misses are mixed messages labelled Uzbek, with the correct reply language. CI now runs the evals with scores only (missed texts hidden).
+- Blocked / needs founder: nothing. No keys needed.
+- Next: B4 (Claude agent loop) stacked on this PR. Known limits: vocabulary-bound, so short messages made only of unlisted words fall back to the previous or default language (B4 will let Claude choose then); English words ending -llar (pillar, cellar) count as weak Uzbek evidence; Kazakh, Tajik and Turkish are not modelled.
+
 ## 2026-12-09 18:00 UTC — B2 Core types and storage
 - Did: `core/message.py` (Message, Conversation, Channel, Role, ConversationStatus), `storage/` with SQLAlchemy 2.0: tenants, conversations, messages, orders, audit log. Every repository call is scoped to one tenant, and the database also refuses rows that mix tenants. Duplicate Telegram webhook messages are stored once. Order totals checked, Postgres-safe big integers.
 - PR: https://github.com/Zuxriddin-art/Suniylash/pull/3 (stacked on #2)

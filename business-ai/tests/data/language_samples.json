@@ -26,6 +26,8 @@
   {"id": "neutral-ok-then-uzbek", "language": "uz_latn", "text": "Ok, ertaga kelaman"},
   {"id": "right-no-apostrophe", "language": "uz_latn", "text": "togri, shu kerak"},
   {"id": "card-transfer", "language": "uz_latn", "text": "Kartaga otkazsam boladimi"},
+  {"id": "expensive-ekan", "language": "uz_latn", "text": "Narxi qimmat ekan, chegirma yo'qmi?"},
+  {"id": "tasty-ekan", "language": "uz_latn", "text": "Tort juda mazali ekan, rahmat!"},
 
   {"id": "greeting-price", "language": "uz_cyrl", "text": "Ассалому алайкум, нархи қанча?"},
   {"id": "delivery-question", "language": "uz_cyrl", "text": "Салом, етказиб бериш борми?"},
@@ -49,6 +51,8 @@
   {"id": "want-three", "language": "uz_cyrl", "text": "Мен 3 та олмоқчи эдим"},
   {"id": "card-transfer", "language": "uz_cyrl", "text": "Картага утказсам буладими"},
   {"id": "courier-not-answering", "language": "uz_cyrl", "text": "Курьерингиз телефонни кутармаяпти"},
+  {"id": "ordered-edi", "language": "uz_cyrl", "text": "Кеча буюртма берган эди, ҳали келмади"},
+  {"id": "expensive-ekan", "language": "uz_cyrl", "text": "Нархи қиммат экан"},
 
   {"id": "greeting-delivery", "language": "ru", "text": "Здравствуйте, сколько стоит доставка?"},
   {"id": "in-stock-size", "language": "ru", "text": "Добрый день! Есть в наличии 42 размер?"},

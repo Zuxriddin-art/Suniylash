@@ -7,10 +7,14 @@ language and script. It only classifies: it never changes or transliterates the 
 
 How it works
 ------------
-1. Normalize. Every Uzbek apostrophe variant (‘ ’ ʻ ʼ ` ´) becomes ``'``, then Unicode
-   NFKC and lowercase. Whitespace-separated chunks that look like a URL, a domain, an
-   e-mail or an @mention are dropped, and digits are removed. Words are then taken with
-   a letters-only regex, so emoji and punctuation drop out on their own.
+1. Normalize. Only the first ``MAX_CHARS`` characters are read. Every Uzbek apostrophe
+   variant (‘ ’ ʻ ʼ ` ´) becomes ``'`` and invisible format characters (zero-width space,
+   soft hyphen, ...) are removed; then Unicode NFKC, lowercase, and removal of leftover
+   combining marks (stress marks). Whitespace-separated chunks that look like a URL, a
+   domain, an e-mail or an @mention are dropped. Words are then taken with a letters-only
+   regex, so digits, emoji and punctuation drop out on their own. In a word that mixes
+   scripts, Latin/Cyrillic look-alike letters (a/а, o/о, c/с, ...) are folded into the
+   word's majority script.
 2. Script. Each word is Cyrillic or Latin by the majority of its letters, which decides
    the suffix lists and letter clues that apply to it.
 3. Score. Each word adds evidence (capped at 1.0 per language per word) to some of
@@ -18,13 +22,15 @@ How it works
 
    a. Common-word lists: a strong word adds 1.0, a weak (short or ambiguous) word 0.5.
       Russian typed in Latin letters (``privet``, ``skolko``, ``mozhno``) counts as ru.
-   b. Uzbek suffix stripping: ``narxini`` -> ``narx`` + ``ini`` matches a strong
-      Uzbek word, so inflected forms count without listing each one.
-   c. Letter and suffix clues for words no list knows. Uzbek: ``ў қ ғ ҳ``, ``o'``/``g'``,
-      ``q`` not followed by ``u``, and suffixes such as ``-mi``, ``-lar``, ``-ni``,
-      ``-ga``, ``-dan``, ``-man``, ``-miz``, ``-yapti``, ``-moqchi``. Russian: ``ы``,
-      ``щ``, ``ь`` and endings such as ``-ться``, ``-ого``, ``-ые``; in Latin letters
-      ``zh``/``kh`` and endings such as ``-tsya``. English: ``w``, ``th`` and endings
+   b. Uzbek suffix stripping: ``narxini`` -> ``narx`` + ``ini`` reaches a strong Uzbek
+      word and ``keladi`` -> ``kel`` + ``adi`` a verb stem, so inflected forms count
+      without listing each one. Verb stems alone (``tur``, ``bol``) are only weak.
+   c. Letter and suffix clues for words no list knows. Uzbek: ``ў қ ғ ҳ``, ``o'``/``g'``
+      (not an English ``'s``), ``q`` not followed by ``u`` in a word with a vowel (not an
+      acronym such as ``QR``), and suffixes such as ``-mi``, ``-lar``, ``-ni``,
+      ``-ga``, ``-dan``, ``-man``, ``-miz``, ``-yapti``, ``-ngiz``. Russian: ``ы``,
+      ``щ``, ``ь`` and endings such as ``-ться``, ``-ите``, ``-ого``; in Latin letters
+      ``zh``/``kh`` and endings such as ``-sya``. English: ``w``, ``th`` and endings
       such as ``-tion``. ``ъ`` and ``э`` also occur in Uzbek Cyrillic, so they are not
       Russian clues. Listed words are checked first, so common English words never
       reach the Uzbek suffix clues.
@@ -37,15 +43,19 @@ How it works
    times an evidence factor, so one or two words never give high confidence.
 5. Reply language. The detected language; for ``mixed`` the strongest language present;
    for ``unknown`` or low confidence the previous reply language, else ``default``.
+   Leaving the previous reply language takes more confidence than leaving the default,
+   so one loanword ("Rahmat" in a Russian chat) does not flip the conversation.
 """
 
 from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import lru_cache
+from types import MappingProxyType
 
 
 class Language(StrEnum):
@@ -81,13 +91,22 @@ MIXED_MIN_SHARE = 0.25
 # ...and with at least this much raw evidence: one strong word or two weak clues. A single
 # weak clue (one suffix) is too easy to hit by accident to call a message mixed.
 MIXED_MIN_SCORE = 1.0
-# Below this confidence the reply language falls back to previous/default. One strong
-# word alone gives 0.5 (enough to switch), one weak clue alone 0.33 (not enough).
+# With no previous reply, a reply in the detected language needs this much confidence,
+# else the reply falls back to the default. One strong word alone gives 0.5 (enough: a
+# first "Спасибо" should get a Russian answer), one weak clue alone 0.33 (not enough).
 LOW_CONFIDENCE = 0.4
+# Inside a conversation, leaving the language the assistant already answered in needs
+# more. One listed word gives 0.5, so a lone "Rahmat", "Спасибо" or "thanks" (often a
+# loanword in another-language chat) keeps the reply language; two strong words of the
+# new language give 0.67 and switch it.
+SWITCH_CONFIDENCE = 0.6
 # Only the first words are scored: plenty to decide, and it bounds the cost of a long paste.
 MAX_WORDS = 400
 # Longer "words" are pasted junk (no real word is this long), so they are skipped.
 MAX_WORD_LENGTH = 40
+# Only this much text is read: room for MAX_WORDS full-length words and their spaces.
+# It bounds the time and memory spent on a huge paste, whatever it contains.
+MAX_CHARS = MAX_WORDS * (MAX_WORD_LENGTH + 1)
 
 
 def _words(text: str) -> frozenset[str]:
@@ -116,11 +135,17 @@ UZ_LATN_STRONG = _words(
     bo'lsa bolsa bo'lmaydi qilib qilish qilaman qildim keldi kelmadi oldim olmadim hali
     hech hamma faqat yana boshqa savol javob ma'lumot malumot rasm mahsulot o'lcham olcham
     rangi qora qizil ko'k yashil sariq oq uy ish yoki ikki uch to'rt besh olti yetti
-    sakkiz bir siz edi edim ekan pul narsa xona
-    kel ber ol tur qil ket tush yoz ko'r kor ayt kut ishla to'la tola bo'l bol bul gaplash
+    sakkiz bir siz edi edim ekan pul narsa xona ular bular shular
     """
 )
-UZ_LATN_WEAK = _words("ha xa va bu shu men ham biz joy rang ta non aleykum salam voy")
+# Verb stems: the suffix stripper's targets (kel-adi, ber-ib, ol-dim). Alone they are only
+# weak, since short stems collide with other words (tur = Russian "тур", bol = "боль").
+UZ_LATN_STEMS = _words(
+    "kel ber ol tur qil ket tush yoz ko'r kor ayt kut ishla to'la tola bo'l bol bul gaplash"
+)
+UZ_LATN_WEAK = UZ_LATN_STEMS | _words(
+    "ha xa va bu shu men ham biz joy rang ta non aleykum salam voy"
+)
 
 UZ_CYRL_STRONG = _words(
     """
@@ -139,11 +164,14 @@ UZ_CYRL_STRONG = _words(
     айтингчи биласизми билмайман тушунмадим майли бўлди булди бўлади булади бўлса булса
     қилиб килиб қилиш килиш хали ҳали ҳеч хеч ҳамма хамма фақат факат яна бошқа бошка
     савол жавоб маълумот малумот расм маҳсулот махсулот ўлчам улчам ранги қора қизил
-    кизил уй иш ёки икки уч тўрт турт беш олти бир сиз эди эдим экан пул нарса хона
-    кел бер ол тур қил кил кет туш ёз кўр кур айт кут ишла тўла бўл бул гаплаш
+    кизил уй иш ёки икки уч тўрт турт беш олти бир сиз эди эдим экан пул нарса хона улар
+    булар шулар
     """
 )
-UZ_CYRL_WEAK = _words("ҳа ха ва бу шу мен ҳам хам биз жой ранг та нон алейкум салам кора")
+UZ_CYRL_STEMS = _words("кел бер ол тур қил кил кет туш ёз кўр кур айт кут ишла тўла бўл бул гаплаш")
+UZ_CYRL_WEAK = UZ_CYRL_STEMS | _words(
+    "ҳа ха ва бу шу мен ҳам хам биз жой ранг та нон алейкум салам кора"
+)
 
 RU_STRONG = _words(
     """
@@ -195,7 +223,7 @@ EN_STRONG = _words(
     just only more any some we our us and or of at be been was were get got know cake
     coffee location hours working work works discount sale free quick fast long minutes
     hour day days week store shop item items product products check wait call number dear
-    sir madam not yeah yep nope doctor dentist clinic visit me if it similar popular
+    sir madam not yeah yep nope doctor dentist clinic visit me if it similar popular o'clock
     regular particular
     """
 )
@@ -207,7 +235,7 @@ NEUTRAL_WORDS = _words(
     """
     ok okay okey oke ок окей оке dollar доллар usd uzs sum сум kg кг km км sm см tort торт
     kafe кафе menyu меню menu taxi taksi такси wifi internet интернет video видео foto
-    фото telefon телефон aksiya акция operator оператор
+    фото telefon телефон aksiya акция operator оператор qr
     """
 )
 
@@ -250,20 +278,45 @@ _UZ_CYRL_SUFFIXES = (
 # check keeps Russian words such as "булка" from looking like an Uzbek stem + suffix.
 _SUFFIX_NEEDS_LAST_LETTER = {"ka": "k", "qa": "q", "ка": "к", "қа": "қ"}
 _MAX_STRIPS = 3
+_MIN_LENGTH_FOR_ONE_LETTER_SUFFIX = 4
+# What the stripper may reach: strong words and verb stems.
+_UZ_LATN_STEM_TARGETS = UZ_LATN_STRONG | UZ_LATN_STEMS
+_UZ_CYRL_STEM_TARGETS = UZ_CYRL_STRONG | UZ_CYRL_STEMS
 
 _LATN_CONSONANTS = frozenset("bcdfghjklmnpqrstvwxyz")
 _CYRL_CONSONANTS = frozenset("бвгджзйклмнпрстфхцчшщқғҳ")
 
 # --- Normalization ----------------------------------------------------------------------
-_APOSTROPHES = str.maketrans(dict.fromkeys("\u2018\u2019\u02bb\u02bc`\u00b4\u2032\u02b9", "'"))
+_APOSTROPHES = dict.fromkeys(map(ord, "\u2018\u2019\u02bb\u02bc`\u00b4\u2032\u02b9"), "'")
+# Invisible format characters that split words when text is pasted from other apps: soft
+# hyphen, combining grapheme joiner, Mongolian vowel separator, zero-width space and
+# joiners, direction marks and embeddings, word joiner and invisible operators, isolates,
+# and the byte-order mark.
+_INVISIBLE = dict.fromkeys(
+    [
+        0x00AD,
+        0x034F,
+        0x180E,
+        *range(0x200B, 0x2010),
+        *range(0x202A, 0x202F),
+        *range(0x2060, 0x2065),
+        *range(0x2066, 0x206A),
+        0xFEFF,
+    ]
+)
+# Applied before NFKC: apostrophe variants become "'" and invisible characters go.
+_BEFORE_NFKC = {**_APOSTROPHES, **_INVISIBLE}
 _EDGE_PUNCTUATION = "\"'.,!?;:()[]{}<>\u00ab\u00bb"
 _DOMAIN_RE = re.compile(
     r"[\w-]+(?:\.[\w-]+)*\.(?:uz|ru|com|net|org|io|me|info|biz|shop|store|app|pro|su|kz)"
     r"(?:[/:?#]\S*)?"
 )
-_DIGITS_RE = re.compile(r"\d+")
-# A word: letters, optionally joined by apostrophes (yo'q, ma'lumot); a trailing
-# apostrophe after o/g is kept (bog').
+# Combining marks left over after NFKC and lower(): stress marks typed into Russian
+# ("сто́ит") and the dot that lower() adds to Turkish-style "İ". NFKC has already composed
+# ў, й and ё into single letters, so they are not affected.
+_COMBINING_MARKS_RE = re.compile("[\u0300-\u036f]")
+# A word: letters only, so digits, emoji and punctuation never get in. Letters may be
+# joined by apostrophes (yo'q, ma'lumot); a trailing apostrophe after o/g is kept (bog').
 _WORD_RE = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*(?:(?<=[og])')?")
 
 
@@ -276,10 +329,29 @@ def _is_link_like(chunk: str) -> bool:
 
 def _normalize(text: str) -> list[str]:
     """Return the message's words, lowercased, without links, mentions, digits or emoji."""
-    text = unicodedata.normalize("NFKC", text.translate(_APOSTROPHES)).lower()
+    text = unicodedata.normalize("NFKC", text.translate(_BEFORE_NFKC)).lower()
+    text = _COMBINING_MARKS_RE.sub("", text)
     text = " ".join(chunk for chunk in text.split() if not _is_link_like(chunk))
-    text = _DIGITS_RE.sub(" ", text)
-    return _WORD_RE.findall(text)
+    return [_fold_lookalikes(word) for word in _WORD_RE.findall(text)]
+
+
+# Letters that look the same in Latin and Cyrillic. Phone keyboards and autocorrect mix
+# them into one word ("сколькo" with a Latin o); they are folded into the word's script.
+_LATIN_LOOKALIKES = "aceopxyk"
+_CYRILLIC_LOOKALIKES = "\u0430\u0441\u0435\u043e\u0440\u0445\u0443\u043a"  # асеорхук
+_TO_CYRILLIC = str.maketrans(_LATIN_LOOKALIKES, _CYRILLIC_LOOKALIKES)
+_TO_LATIN = str.maketrans(_CYRILLIC_LOOKALIKES, _LATIN_LOOKALIKES)
+
+
+def _fold_lookalikes(word: str) -> str:
+    """Fold look-alike letters of the minority script into the word's majority script."""
+    if word.isascii():
+        return word
+    cyrillic = sum(_is_cyrillic(char) for char in word)
+    latin = sum("a" <= char <= "z" for char in word)
+    if not latin or cyrillic == latin:
+        return word
+    return word.translate(_TO_CYRILLIC if cyrillic > latin else _TO_LATIN)
 
 
 def _is_cyrillic(char: str) -> bool:
@@ -302,13 +374,17 @@ def _ends(word: str, suffix: str, *, min_stem: int, before: frozenset[str] | Non
 
 
 def _uzbek_stem(word: str, suffixes: list[str], stems: frozenset[str]) -> bool:
-    """True if stripping up to three Uzbek suffixes leaves a strong Uzbek word."""
+    """True if stripping up to three Uzbek suffixes leaves a strong Uzbek word or stem."""
     candidates = [word]
     for _ in range(_MAX_STRIPS):
         next_candidates = []
         for candidate in candidates:
             for suffix in suffixes:
                 if candidate.endswith(suffix) and len(candidate) - len(suffix) >= 2:
+                    # A one-letter suffix on a short word is too easy to hit by chance
+                    # (Russian "бери" is not Uzbek бер-и).
+                    if len(suffix) == 1 and len(candidate) <= _MIN_LENGTH_FOR_ONE_LETTER_SUFFIX:
+                        continue
                     stem = candidate[: -len(suffix)]
                     needed = _SUFFIX_NEEDS_LAST_LETTER.get(suffix)
                     if needed is not None and stem[-1] != needed:
@@ -332,21 +408,35 @@ class _Clues:
         self.scores[language] = min(STRONG, self.scores.get(language, 0.0) + weight)
 
 
+# Uzbek plural endings. The stem needs 3+ letters and must not end in "u": that keeps
+# English "molar", "solar" (2-letter stem) and Latinate "-ular" words (cellular, modular)
+# out, while gul-lar, pul-lar and yil-lar still count. Pronouns (ular) are listed words.
+_LATN_PLURAL = ("lar", "lari", "larda")
+_LATN_PLURAL_STEM_END = frozenset("abcdefghijklmnopqrstvwxyz'") - {"u"}
 # Uzbek verb endings, counted only after a consonant: Russian words with the same
 # letters have a vowel there ("uvidim", "uragan", "сидим", "ураган").
 _UZ_LATN_VERB_ENDINGS = ("adi", "dim", "gan", "ib", "sam")
 _UZ_CYRL_VERB_ENDINGS = ("ади", "дим", "ган", "иб", "сам")
-_UZ_LATN_STRONG_PARTS = ("yapti", "yapman", "yapsiz", "yapmiz", "moqchi", "ingiz", "ngiz")
-_RU_LATN_ENDINGS = ("tsya", "sya", "ogo", "yte", "aet", "ayet", "yut", "nyy", "skiy")
+# Every entry in these clue lists can change a result on its own. Entries that another
+# rule always covers are left out: -moqchi has q (and -моқчи has қ), -ingiz contains
+# -ngiz, -yapsiz ends in -siz, -larni/-larga/-lardan are caught by -ni/-ga/-dan, -tsya
+# ends in -sya, -ые/-ый contain ы, -ть/-ешь/-ость contain ь, and -ание/-ение end in -ие.
+_UZ_LATN_STRONG_PARTS = ("yapti", "yapman", "yapmiz", "ngiz")
+_RU_LATN_ENDINGS = ("sya", "ogo", "yte", "aet", "ayet", "yut", "nyy", "skiy")
 _EN_ENDINGS = ("tion", "sion", "ness", "ly", "ble")
+# Uzbek o'/g' (so'm, o't, g'isht), but not an English possessive or contraction 's
+# (nothing's, dog's). "o'clock" is a listed English word, so it never gets here.
+_UZ_APOSTROPHE_RE = re.compile(r"[og]'(?!s$)")
 # Uzbek Latin uses q freely (qancha, qayerda); English almost only writes it as "qu".
+# Only in a word with a vowel: acronyms such as "QR" or "SQL" are not Uzbek words.
 _Q_NOT_BEFORE_U = re.compile(r"q(?!u)")
+_VOWEL_RE = re.compile(r"[aeiou]")
 
 
 def _latin_clues(word: str) -> _Clues:
     clues = _Clues()
     consonants = _LATN_CONSONANTS
-    if "o'" in word or "g'" in word or _Q_NOT_BEFORE_U.search(word):
+    if _UZ_APOSTROPHE_RE.search(word) or (_Q_NOT_BEFORE_U.search(word) and _VOWEL_RE.search(word)):
         clues.add(Language.UZ_LATN, STRONG)
     if any(part in word for part in _UZ_LATN_STRONG_PARTS) or any(
         _ends(word, s, min_stem=2) for s in ("siz", "sizmi", "sizlar")
@@ -354,14 +444,12 @@ def _latin_clues(word: str) -> _Clues:
         clues.add(Language.UZ_LATN, STRONG)
     elif (
         _ends(word, "mi", min_stem=2, before=consonants)
-        or any(
-            _ends(word, s, min_stem=2)
-            for s in ("lar", "lari", "larni", "larga", "larda", "lardan", "miz")
-        )
+        or any(_ends(word, s, min_stem=3, before=_LATN_PLURAL_STEM_END) for s in _LATN_PLURAL)
+        or _ends(word, "miz", min_stem=2)
         or any(_ends(word, s, min_stem=3, before=consonants) for s in ("ni", "ga", "dan"))
         or _ends(word, "man", min_stem=3, before=frozenset("aiy"))
         or any(_ends(word, s, min_stem=3, before=consonants) for s in _UZ_LATN_VERB_ENDINGS)
-        or any(_ends(word, s, min_stem=2) for s in ("aydi", "moq"))
+        or _ends(word, "aydi", min_stem=2)
     ):
         clues.add(Language.UZ_LATN, WEAK)
     if "zh" in word or "shch" in word:
@@ -374,14 +462,12 @@ def _latin_clues(word: str) -> _Clues:
 
 
 _UZ_CYRL_LETTERS = frozenset("ўқғҳ")
-_UZ_CYRL_STRONG_PARTS = ("япти", "япман", "япсиз", "япмиз", "моқчи", "мокчи", "ингиз", "нгиз")
+_UZ_CYRL_STRONG_PARTS = ("япти", "япман", "япмиз", "мокчи", "нгиз")
+_CYRL_PLURAL = ("лар", "лари", "ларда")
 # Reflexive verbs and polite imperatives (записаться, подскажите, скиньте): never Uzbek.
 _RU_STRONG_ENDINGS = ("ться", "тся", "ите", "йте", "ьте")
 # Common Russian adjective, verb and noun endings that Uzbek words do not have.
-_RU_ENDINGS = (
-    "ого", "его", "ые", "ый", "ая", "ое", "ие", "ешь", "ете", "ют", "ость", "ание", "ение",
-    "ть",
-)  # fmt: skip
+_RU_ENDINGS = ("ого", "его", "ая", "ое", "ие", "ете", "ют")
 
 
 def _cyrillic_clues(word: str) -> _Clues:
@@ -395,14 +481,12 @@ def _cyrillic_clues(word: str) -> _Clues:
         clues.add(Language.UZ_CYRL, STRONG)
     elif (
         _ends(word, "ми", min_stem=2, before=consonants)
-        or any(
-            _ends(word, s, min_stem=2)
-            for s in ("лар", "лари", "ларни", "ларга", "ларда", "лардан", "миз")
-        )
+        or any(_ends(word, s, min_stem=2) for s in _CYRL_PLURAL)
+        or _ends(word, "миз", min_stem=2)
         or any(_ends(word, s, min_stem=3, before=consonants) for s in ("ни", "га", "дан"))
         or _ends(word, "ман", min_stem=3, before=frozenset("аий"))
         or any(_ends(word, s, min_stem=3, before=consonants) for s in _UZ_CYRL_VERB_ENDINGS)
-        or any(_ends(word, s, min_stem=2) for s in ("айди", "моқ", "мок"))
+        or any(_ends(word, s, min_stem=2) for s in ("айди", "мок"))
     ):
         clues.add(Language.UZ_CYRL, WEAK)
     if "ы" in word or "щ" in word or word.endswith(_RU_STRONG_ENDINGS):
@@ -412,20 +496,30 @@ def _cyrillic_clues(word: str) -> _Clues:
     return clues
 
 
-@lru_cache(maxsize=8192)
 def _word_evidence(word: str) -> tuple[tuple[Language, float], ...]:
-    """Evidence one word gives, as (language, weight) pairs."""
-    if word in NEUTRAL_WORDS or len(word) > MAX_WORD_LENGTH:
+    """Evidence one word gives, as (language, weight) pairs.
+
+    Oversized "words" are pasted junk: they give no evidence and are checked here, before
+    the cache, so they never become cache keys.
+    """
+    if len(word) > MAX_WORD_LENGTH:
+        return ()
+    return _cached_word_evidence(word)
+
+
+@lru_cache(maxsize=8192)
+def _cached_word_evidence(word: str) -> tuple[tuple[Language, float], ...]:
+    if word in NEUTRAL_WORDS:
         return ()
     listed = _LEXICON.get(word)
     if listed:
         return listed
     cyrillic = sum(_is_cyrillic(c) for c in word) > len(word) / 2
     if cyrillic:
-        if _uzbek_stem(word, _UZ_CYRL_SUFFIXES, UZ_CYRL_STRONG):
+        if _uzbek_stem(word, _UZ_CYRL_SUFFIXES, _UZ_CYRL_STEM_TARGETS):
             return ((Language.UZ_CYRL, STRONG),)
         return tuple(_cyrillic_clues(word).scores.items())
-    if _uzbek_stem(word, _UZ_LATN_SUFFIXES, UZ_LATN_STRONG):
+    if _uzbek_stem(word, _UZ_LATN_SUFFIXES, _UZ_LATN_STEM_TARGETS):
         return ((Language.UZ_LATN, STRONG),)
     return tuple(_latin_clues(word).scores.items())
 
@@ -438,12 +532,13 @@ class Detection:
     """Result of :func:`detect_language`.
 
     ``scores`` holds each reply language's share of the evidence (summing to 1.0, or all
-    0.0 when there was none). ``reply_language`` is never ``mixed`` or ``unknown``.
+    0.0 when there was none) as a read-only mapping; it is left out of the hash.
+    ``reply_language`` is never ``mixed`` or ``unknown``.
     """
 
     language: Language
     confidence: float
-    scores: dict[str, float]
+    scores: Mapping[str, float] = field(hash=False)
     reply_language: Language
 
     def __post_init__(self) -> None:
@@ -453,7 +548,8 @@ class Detection:
         )
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError("confidence must be between 0 and 1")
-        object.__setattr__(self, "scores", dict(self.scores))
+        # A read-only copy: later changes to the caller's dict cannot leak in.
+        object.__setattr__(self, "scores", MappingProxyType(dict(self.scores)))
 
 
 def _require_reply_language(name: str, value: object) -> Language:
@@ -466,20 +562,32 @@ def _require_reply_language(name: str, value: object) -> Language:
     return language
 
 
+def _as_reply_language(value: object) -> Language | None:
+    """``value`` as a reply language, or None for anything else (mixed, unknown, junk)."""
+    try:
+        language = Language(value)
+    except (TypeError, ValueError):
+        return None
+    return language if language in REPLY_LANGUAGES else None
+
+
 def detect_language(
     text: str,
     *,
-    default: Language = Language.UZ_LATN,
-    previous: Language | None = None,
+    default: Language | str = Language.UZ_LATN,
+    previous_reply: Language | str | None = None,
 ) -> Detection:
     """Detect the language of one customer message and the language to reply in.
 
-    ``default`` and ``previous`` (the last reply language, if any) must be one of
-    uz_latn, uz_cyrl, ru or en; anything else raises ``ValueError``.
+    ``default`` is the tenant's reply language when nothing better is known. It must be
+    one of uz_latn, uz_cyrl, ru or en; anything else raises ``ValueError``.
+
+    ``previous_reply`` is the last turn's ``Detection.reply_language``: the language the
+    assistant answered in. It never raises: anything that is not one of the four reply
+    languages (mixed, unknown, None, an unknown string) counts as no previous reply.
     """
     default = _require_reply_language("default", default)
-    if previous is not None:
-        previous = _require_reply_language("previous", previous)
+    previous = _as_reply_language(previous_reply)
     if not isinstance(text, str):
         raise TypeError("text must be a string")
     fallback = previous or default
@@ -487,7 +595,7 @@ def detect_language(
     raw = dict.fromkeys(REPLY_LANGUAGES, 0.0)
     # Letters in the words that voted for each language: how much of the text it covers.
     letters = dict.fromkeys(REPLY_LANGUAGES, 0)
-    for word in _normalize(text)[:MAX_WORDS]:
+    for word in _normalize(text[:MAX_CHARS])[:MAX_WORDS]:
         for language, weight in _word_evidence(word):
             raw[language] += weight
             letters[language] += len(word)
@@ -525,6 +633,8 @@ def detect_language(
         confidence = shares[dominant] * evidence
 
     confidence = round(min(1.0, max(0.0, confidence)), 4)
-    reply = dominant if confidence >= LOW_CONFIDENCE else fallback
+    switching = previous is not None and dominant != previous
+    threshold = SWITCH_CONFIDENCE if switching else LOW_CONFIDENCE
+    reply = dominant if confidence >= threshold else fallback
     scores = {lang.value: round(shares[lang], 4) for lang in REPLY_LANGUAGES}
     return Detection(language, confidence, scores, reply)
