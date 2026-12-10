@@ -50,3 +50,6 @@ jobs:
 
       - name: Tests
         run: pytest
+
+      - name: Evals (held-out sets, accuracy report in the log)
+        run: pytest evals -rP
