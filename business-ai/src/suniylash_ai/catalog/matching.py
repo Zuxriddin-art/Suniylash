@@ -12,7 +12,8 @@ Method
 1. One spelling. Query and catalog text go through the same steps: apostrophe variants
    (‘ ’ ʻ ʼ `) become ', Unicode NFKC, lower case, stress marks removed. Cyrillic is
    transliterated to Latin with Uzbek rules (қ q, ў o', ғ g', ҳ h, ж j, х x, ц ts, ы i,
-   е ye at the start of a word or after a vowel), which also cover Russian. Each word
+   е and ё ye and yo at the start of a word or after a vowel, and both e after a
+   consonant, since Russian ё is mostly typed as е), which also cover Russian. Each word
    is then folded to a "skeleton" that merges spellings customers use interchangeably:
    o' and g' lose the apostrophe ("koylak" = "ko'ylak" = "кўйлак"), q -> k, h -> x
    (except in sh and ch), zh -> j, kh -> x, dzh -> j, doubled letters become single, and
@@ -32,7 +33,17 @@ Method
    count as one), 0.8 one typo between stems of five letters or more, 0.75 two typos
    (seven letters or more), or, when the query word is the start of a longer catalog
    word, the share of it covered less 0.05 (so "futbol", football, scores only 0.70 for
-   "futbolka": too weak on its own). If a query word matches some catalog word
+   "futbolka": too weak on its own). Typos are found through a symmetric-delete index
+   (see :class:`CatalogIndex`): two words are one typo apart only if they share the
+   word itself or the word with one letter taken out, so every one-typo pair is found
+   with a few lookups. Two typos are looked up the same way, one letter out of the
+   catalog word and up to two out of the query word. That finds a query word with two
+   extra letters, or an extra letter and a wrong or missing one, but not one with two
+   wrong or missing letters; this is accepted, as two typos score only 0.75 and
+   finding them all would need an index about four times bigger. Typo and prefix
+   matching run for the first eight words of a query only (``MAX_FUZZY_WORDS``), and at
+   most 64 catalog words are compared with a cut-off word, so the work per query is
+   bounded whatever the catalog and the query. If a query word matches some catalog word
    exactly or by stem, its typo and prefix matches are dropped: it was not mistyped
    ("t-shirt" is not a typo of "shirt"). Catalog words come from the name and aliases
    (score x1.0), the category (x0.9) and the letter runs of the SKU (x0.85). Common
@@ -50,23 +61,48 @@ Method
    products in that size. A product whose SKU is in the query comes first.
 7. Order. Higher score first, then more exact word matches, then products not known to
    be out of stock, then catalog order. The result depends only on the arguments.
+
+Cost
+----
+Preparing a catalog (:class:`CatalogIndex`) is the costly part, and is done once per
+catalog version: about 0.3 s for 10,000 products named with a shop's usual words, and
+up to a few seconds when every product brings new words (codes, brands). The prepared
+catalogs are kept in :data:`INDEX_CACHE`, least recently used out first, within a budget
+of products and of catalog words. A search on a prepared catalog takes about a
+millisecond. Async code (``TenantScope.search_products_async``) does both in a worker
+thread, so other conversations are not held up.
 """
 
 from __future__ import annotations
 
 import bisect
 import re
+import threading
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+import zlib
+from array import array
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 from suniylash_ai.catalog.products import Product
 
 DEFAULT_LIMIT = 5
-# Only this much of a query is read; a pasted essay cannot slow the search down.
+# Only this much of a query is read, and only its first MAX_QUERY_WORDS words count.
 MAX_QUERY_CHARACTERS = 500
 MAX_QUERY_WORDS = 24
+# Typo and prefix matching, the costly part, runs for at most this many query words (the
+# others still match exactly or by stem), so the work per query is bounded.
+MAX_FUZZY_WORDS = 8
+# What the process keeps prepared for search, over all catalogs (see IndexCache): at most
+# this many products, and this many distinct catalog words and stems. Memory follows the
+# words more than the products: a catalog whose every name is made of new words (codes,
+# brands, part numbers) costs about 0.25 KB per word, so the word budget holds the
+# cache to about 250 MB however its catalogs look.
+DEFAULT_CACHE_PRODUCTS = 200_000
+DEFAULT_CACHE_TERMS = 1_000_000
 
 # Scores of one word match (step 4).
 EXACT = 1.0
@@ -108,7 +144,6 @@ _CYRILLIC_TO_LATIN = {
     "в": "v",
     "г": "g",
     "д": "d",
-    "ё": "yo",
     "ж": "j",
     "з": "z",
     "и": "i",
@@ -177,9 +212,13 @@ def _transliterate(text: str) -> str:
     out: list[str] = []
     previous = " "
     for char in text:
-        if char == "е":
-            start = not previous.isalpha()
-            out.append("ye" if start or previous in _YE_AFTER else "e")
+        if char in "её":
+            if not previous.isalpha() or previous in _YE_AFTER:
+                out.append("ye" if char == "е" else "yo")  # word start or after a vowel
+            else:
+                # After a consonant: е is "e", and so is ё, which is Russian there and often
+                # written as е ("лепешка" for "лепёшка"); Uzbek ё is "yo" ("ёз", "оёқ").
+                out.append("e")
         else:
             out.append(_CYRILLIC_TO_LATIN.get(char, char))
         previous = char
@@ -218,6 +257,11 @@ _SUFFIXES = tuple(
         key=lambda s: (-len(s), s),
     )
 )
+# The suffixes by their last letter: only those can come off a word that ends in it.
+_SUFFIXES_BY_LAST: dict[str, tuple[str, ...]] = {
+    last: tuple(suffix for suffix in _SUFFIXES if suffix[-1] == last)
+    for last in {suffix[-1] for suffix in _SUFFIXES}
+}
 # Russian adjective endings, after which a three-letter stem still counts ("bel-aya").
 # "i" is "ый"/"ий" typed as "yy" and folded.
 _ADJECTIVE_ENDINGS = frozenset(
@@ -226,9 +270,14 @@ _ADJECTIVE_ENDINGS = frozenset(
 _MAX_STRIPS = 3
 _MIN_STEM = 4
 _LONG_STEM = 5
+# Typos are allowed from four letters, two typos from seven letters.
+_MIN_TYPO_LENGTH = 4
+_TWO_TYPO_LENGTH = 7
+# A cut-off word is compared with at most this many catalog words that start with it.
+_MAX_PREFIX_WORDS = 64
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Word:
     text: str  # the skeleton
     stems: frozenset[str]  # the skeleton and its stems of four letters or more
@@ -255,7 +304,7 @@ def _strip(word: str, suffix: str) -> list[str]:
     return [stem]
 
 
-@lru_cache(maxsize=65536)
+@lru_cache(maxsize=4096)  # query words; an index build calls _analyse_word directly
 def _word(text: str) -> _Word:
     """The stems of a skeleton (step 2). Uzbek suffixes are stripped one after another
     from the end; a Russian or English ending sits under them and is the last strip."""
@@ -266,7 +315,7 @@ def _word(text: str) -> _Word:
     for depth in range(_MAX_STRIPS):
         found: list[str] = []
         for current in frontier:
-            for suffix in _SUFFIXES:
+            for suffix in _SUFFIXES_BY_LAST.get(current[-1:], ()):
                 uzbek = suffix in _UZBEK_SUFFIX_SET
                 for stem in _strip(current, suffix):
                     if len(stem) >= _MIN_STEM:
@@ -516,9 +565,9 @@ def _compact(text: str) -> str:
     return "".join(char for char in _prepare(text) if char.isalnum())
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Entry:
-    """One product, analysed once."""
+    """One product, analysed once; owned by its :class:`CatalogIndex`."""
 
     words: Mapping[str, float]  # skeleton -> source factor
     sizes: frozenset[str]
@@ -526,7 +575,6 @@ class _Entry:
     out_of_stock: bool
 
 
-@lru_cache(maxsize=65536)
 def _entry(product: Product) -> _Entry:
     words: dict[str, float] = {}
     sizes: set[str] = set()
@@ -550,49 +598,48 @@ def _entry(product: Product) -> _Entry:
     return _Entry(words, frozenset(sizes), _compact(product.sku), product.stock == 0)
 
 
-@dataclass(frozen=True)
-class _Index:
-    entries: tuple[_Entry, ...]
-    postings: Mapping[str, tuple[int, ...]]  # skeleton -> positions of its products
-    stem_postings: Mapping[str, tuple[str, ...]]  # stem -> skeletons that have it
-    short_postings: Mapping[str, tuple[str, ...]]
-    by_length: Mapping[int, tuple[str, ...]]  # skeletons by length, for typos
-    sorted_words: tuple[str, ...]  # for "starts with"
-    long_stems: Mapping[int, tuple[tuple[str, str], ...]]  # len -> (stem, skeleton)
-    skus: Mapping[str, tuple[int, ...]]
+def _analyse_word(text: str) -> _Word:
+    """:func:`_word` without its cache, for index builds: each catalog word is analysed
+    once, and caching tens of thousands of them would only push query words out."""
+    return _word.__wrapped__(text)  # type: ignore[attr-defined, no-any-return]
 
 
-def _group(pairs: Iterable[tuple[object, object]]) -> dict:
-    grouped: dict = {}
+def _hash64(text: str) -> int:
+    """A 64-bit hash of ``text`` that is the same in every process (``hash()`` is not)."""
+    data = text.encode()
+    return zlib.crc32(data) << 32 | zlib.adler32(data)
+
+
+def _variant_arrays(keys: Sequence[str]) -> tuple[array[int], array[int]]:
+    """The symmetric-delete index of ``keys``: the 64-bit hash of every variant (a key,
+    and the key with one letter taken out) in ascending order, and the number of the key
+    each variant comes from. Sorted in 256 parts by the top byte of the hash, so that
+    no single step holds the interpreter for long: a search on another thread (or the
+    event loop) keeps running while a large catalog is prepared."""
+    parts: list[list[int]] = [[] for _ in range(256)]
+    for number, key in enumerate(keys):
+        for variant in {key} | _deletions(key):
+            hashed = _hash64(variant)
+            parts[hashed >> 56].append(hashed << 32 | number)
+    hashes, numbers = array("Q"), array("I")
+    for part in parts:
+        part.sort()
+        hashes.extend(value >> 32 for value in part)
+        numbers.extend(value & 0xFFFFFFFF for value in part)
+        part.clear()
+    return hashes, numbers
+
+
+def _group(pairs: Iterable[tuple[Hashable, Any]]) -> dict[Any, tuple[Any, ...]]:
+    grouped: dict[Any, list[Any]] = {}
     for key, value in pairs:
         grouped.setdefault(key, []).append(value)
     return {key: tuple(values) for key, values in grouped.items()}
 
 
-@lru_cache(maxsize=32)
-def _index(products: tuple[Product, ...]) -> _Index:
-    entries = tuple(_entry(product) for product in products)
-    postings = _group(
-        (skeleton, position) for position, entry in enumerate(entries) for skeleton in entry.words
-    )
-    words = [_word(skeleton) for skeleton in sorted(postings)]
-    return _Index(
-        entries=entries,
-        postings=postings,
-        stem_postings=_group((stem, w.text) for w in words for stem in w.stems),
-        short_postings=_group((stem, w.text) for w in words for stem in w.short_stems),
-        by_length=_group((len(w.text), w.text) for w in words),
-        sorted_words=tuple(w.text for w in words),
-        long_stems=_group((len(stem), (stem, w.text)) for w in words for stem in w.long_stems),
-        skus=_group(
-            (entry.sku, position)
-            for position, entry in enumerate(entries)
-            if len(entry.sku) >= MIN_SKU_MATCH_LENGTH
-        ),
-    )
-
-
-# --- step 4: word matches --------------------------------------------------------------------
+def _deletions(word: str) -> set[str]:
+    """``word`` with one letter taken out, in every possible place."""
+    return {word[:i] + word[i + 1 :] for i in range(len(word))}
 
 
 def _one_edit(a: str, b: str) -> bool:
@@ -633,154 +680,345 @@ def _distance(a: str, b: str, limit: int) -> int:
     return min(previous[-1], limit + 1)
 
 
+def _typo_between_stems(a: str, b: str) -> bool:
+    """Whether a one-letter difference between ``a`` and ``b``, where one is a stem, can be
+    a typo: not if they end differently (that is the ending) or one just continues the
+    other ("futbol" is not a typo of "futbolk(a)")."""
+    return a[-1] == b[-1] and not a.startswith(b) and not b.startswith(a)
+
+
 def _typos_allowed(length: int) -> int:
-    return 0 if length < 4 else 1 if length < 7 else 2
+    return 0 if length < _MIN_TYPO_LENGTH else 1 if length < _TWO_TYPO_LENGTH else 2
 
 
-def _matches(word: _Word, index: _Index) -> dict[str, float]:
-    """Catalog skeletons that ``word`` matches, with their scores (step 4)."""
-    found: dict[str, float] = {}
-
-    def offer(skeleton: str, score: float) -> None:
-        if score > found.get(skeleton, 0.0):
-            found[skeleton] = score
-
-    text = word.text
-    if text in index.postings:
-        offer(text, EXACT)
-    for stem in word.stems:
-        for skeleton in index.stem_postings.get(stem, ()):
-            offer(skeleton, STEM)
-    for stem in word.short_stems:
-        for skeleton in index.short_postings.get(stem, ()):
-            offer(skeleton, STEM)
-    for root in word.roots:
-        if root in index.postings:
-            offer(root, STEM)
-    for stem in word.stems:
-        for synonym in _SYNONYMS.get(stem, ()):
-            for skeleton in index.stem_postings.get(synonym, ()):
-                offer(skeleton, STEM)
-    for length in range(len(text) - 2, len(text) + 3):
-        allowed = _typos_allowed(min(len(text), length))
-        for skeleton in index.by_length.get(length, ()) if allowed else ():
-            if found.get(skeleton, 0.0) >= ONE_TYPO:
-                continue
-            if _one_edit(text, skeleton):
-                offer(skeleton, ONE_TYPO)
-            elif allowed == 2 and _distance(text, skeleton, 2) == 2:
-                offer(skeleton, TWO_TYPOS)
-    if len(text) >= _MIN_STEM:  # a cut-off word: "krossov" for "krossovka"
-        position = bisect.bisect_right(index.sorted_words, text)
-        while position < len(index.sorted_words):
-            skeleton = index.sorted_words[position]
-            if not skeleton.startswith(text):
-                break
-            offer(skeleton, len(text) / len(skeleton) - PREFIX_PENALTY)
-            position += 1
-    for stem in word.long_stems:
-        for length in (len(stem) - 1, len(stem), len(stem) + 1):
-            for other, skeleton in index.long_stems.get(length, ()):
-                if found.get(skeleton, 0.0) >= STEM_TYPO or stem[-1] != other[-1]:
-                    continue  # stems that end differently differ at the ending, not by a typo
-                if not other.startswith(stem) and not stem.startswith(other):
-                    if _one_edit(stem, other):
-                        offer(skeleton, STEM_TYPO)
-    # A word the catalog has (as such or by stem) was not mistyped: its near misses are
-    # other words ("tshirt" is not a typo of "shirt" when the catalog has "tshirt").
-    floor = STEM if max(found.values(), default=0.0) >= STEM else WEAKEST_MATCH
-    return {skeleton: score for skeleton, score in found.items() if score >= floor}
-
-
-# --- steps 5 to 7: the query and the ranking ----------------------------------------------
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _QueryWord:
     weight: float
     matches: Mapping[str, float]
 
 
-def _sku_hits(prepared: str, index: _Index) -> set[int]:
-    chunks = [prepared, *prepared.split()]
-    hits: set[int] = set()
-    for chunk in chunks:
-        hits.update(index.skus.get("".join(c for c in chunk if c.isalnum()), ()))
-    return hits
+def _check_arguments(query: object, limit: object) -> None:
+    if not isinstance(query, str):
+        raise TypeError("query must be a string")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
 
 
-def _query(prepared: str, index: _Index) -> tuple[list[_QueryWord], list[str]]:
-    tokens = _tokens(prepared, both_forms=False)
-    skeletons: list[str] = []
-    sizes: list[str] = []
-    position = 0
-    while position < len(tokens):
-        kind, value = tokens[position]
-        position += 1
-        if kind == "size":
-            sizes.append(value)
-            continue
-        if position < len(tokens) and tokens[position][0] == "word":
-            joined = _skeleton(value + tokens[position][1])
-            if joined in index.postings:  # "t shirt", "jigar rang"
-                skeletons.append(joined)
-                position += 1
+class CatalogIndex:
+    """A catalog prepared for search. Build it once per catalog (version) and reuse it.
+
+    Building is the costly part: every product is analysed and a symmetric-delete index
+    of the catalog's words is made (each word of four letters or more, and each way of
+    taking one letter out of it), so a typo is found with a few lookups instead of a
+    scan of the vocabulary. That index is two sorted arrays (a 64-bit hash of each
+    variant and the word it comes from), about 12 bytes a variant, searched by
+    bisection; a hash that matches by chance only adds a candidate the exact edit check
+    then drops. Searching never changes the index, so one index can serve several
+    threads. :class:`IndexCache` keeps built indexes.
+    """
+
+    def __init__(self, products: Iterable[Product]) -> None:
+        catalog = tuple(products)
+        if not all(isinstance(product, Product) for product in catalog):
+            raise TypeError("products must be Product objects")
+        self.products: tuple[Product, ...] = catalog
+        entries = tuple(_entry(product) for product in catalog)
+        self._entries = entries
+        self._postings = _group(
+            (skeleton, position)
+            for position, entry in enumerate(entries)
+            for skeleton in entry.words
+        )
+        self._sorted_words = tuple(sorted(self._postings))
+        stems: list[tuple[str, str]] = []
+        short_stems: list[tuple[str, str]] = []
+        # Words of four letters or more and stems of five or more, by every one-letter
+        # deletion: the typo candidates (stem_postings maps a stem back to its words).
+        keys: set[str] = set()
+        for skeleton in self._sorted_words:
+            word = _analyse_word(skeleton)
+            stems.extend((stem, skeleton) for stem in word.stems)
+            short_stems.extend((stem, skeleton) for stem in word.short_stems)
+            if len(skeleton) >= _MIN_TYPO_LENGTH:
+                keys.add(skeleton)
+            keys.update(word.long_stems)
+        self._stem_postings = _group(stems)
+        self._short_postings = _group(short_stems)
+        del stems, short_stems
+        self._typo_keys = tuple(sorted(keys))
+        self._variant_hashes, self._variant_keys = _variant_arrays(self._typo_keys)
+        self._sizes = _group(
+            (size, position) for position, entry in enumerate(entries) for size in entry.sizes
+        )
+        self._skus = _group(
+            (entry.sku, position)
+            for position, entry in enumerate(entries)
+            if len(entry.sku) >= MIN_SKU_MATCH_LENGTH
+        )
+
+    def __len__(self) -> int:
+        return len(self.products)
+
+    @property
+    def term_count(self) -> int:
+        """Distinct catalog words and stems in the index: what its memory grows with."""
+        return len(self._postings) + len(self._stem_postings) + len(self._short_postings)
+
+    def search(self, query: str, limit: int = DEFAULT_LIMIT) -> list[Product]:
+        """The products ``query`` is about, best match first (see :func:`search`)."""
+        return [self.products[position] for position in self.positions(query, limit)]
+
+    def positions(self, query: str, limit: int = DEFAULT_LIMIT) -> list[int]:
+        """Like :meth:`search`, but the products' positions in :attr:`products`."""
+        _check_arguments(query, limit)
+        prepared = _prepare(query[:MAX_QUERY_CHARACTERS])
+        if not self.products or not prepared.strip():
+            return []
+        words, sizes = self._query(prepared)
+        return self._rank(words, sizes, self._sku_hits(prepared))[:limit]
+
+    # --- step 4: word matches ----------------------------------------------------------------
+
+    def _matches(self, word: _Word, *, fuzzy: bool) -> dict[str, float]:
+        """Catalog skeletons that ``word`` matches, with their scores (step 4)."""
+        found: dict[str, float] = {}
+
+        def offer(skeleton: str, score: float) -> None:
+            if score > found.get(skeleton, 0.0):
+                found[skeleton] = score
+
+        text = word.text
+        if text in self._postings:
+            offer(text, EXACT)
+        for stem in word.stems:
+            for skeleton in self._stem_postings.get(stem, ()):
+                offer(skeleton, STEM)
+            for synonym in _SYNONYMS.get(stem, ()):
+                for skeleton in self._stem_postings.get(synonym, ()):
+                    offer(skeleton, STEM)
+        for stem in word.short_stems:
+            for skeleton in self._short_postings.get(stem, ()):
+                offer(skeleton, STEM)
+        for root in word.roots:
+            if root in self._postings:
+                offer(root, STEM)
+        # A word the catalog has (as such or by stem) was not mistyped: its near misses are
+        # other words ("tshirt" is not a typo of "shirt" when the catalog has "tshirt").
+        if max(found.values(), default=0.0) >= STEM:
+            return {skeleton: score for skeleton, score in found.items() if score >= STEM}
+        if fuzzy:
+            self._typo_matches(word, offer)
+            self._prefix_matches(text, offer)
+        return {skeleton: score for skeleton, score in found.items() if score >= WEAKEST_MATCH}
+
+    def _near(self, form: str, two_typos: bool) -> set[str]:
+        """Catalog words that may be one typo (or, with ``two_typos``, two) from ``form``:
+        those sharing ``form`` or one of its one- or two-letter deletions with the index."""
+        probes = {form} | _deletions(form)
+        if two_typos:
+            probes |= {shorter for probe in _deletions(form) for shorter in _deletions(probe)}
+        found: set[str] = set()
+        for probe in probes:
+            found.update(self._keys_with_variant(probe))
+        return found
+
+    def _keys_with_variant(self, variant: str) -> Iterator[str]:
+        """Typo keys that are ``variant`` or become it with one letter taken out (and,
+        rarely, keys whose variant only shares its hash)."""
+        hashes, wanted = self._variant_hashes, _hash64(variant)
+        position = bisect.bisect_left(hashes, wanted)
+        while position < len(hashes) and hashes[position] == wanted:
+            yield self._typo_keys[self._variant_keys[position]]
+            position += 1
+
+    def _typo_matches(self, word: _Word, offer: Callable[[str, float], None]) -> None:
+        """One typo (0.85), two typos in long words (0.75), or a typo together with an
+        ending on either side (0.8: "futbokalar" for "futbolka", "kuylak" for "ko'ylagi")."""
+        text = word.text
+        if len(text) >= _MIN_TYPO_LENGTH:
+            for key in self._near(text, len(text) >= _TWO_TYPO_LENGTH):
+                if _one_edit(text, key):
+                    for skeleton in self._stem_postings.get(key, ()):
+                        if skeleton == key:
+                            offer(skeleton, ONE_TYPO)
+                        elif _typo_between_stems(text, key):
+                            offer(skeleton, STEM_TYPO)
+                elif key in self._postings and _typos_allowed(min(len(text), len(key))) == 2:
+                    if _distance(text, key, 2) == 2:
+                        offer(key, TWO_TYPOS)
+        for stem in word.long_stems:
+            if stem == text:
                 continue
-        if len(value) >= 2 and not _is_filler(value):
-            skeletons.append(value)
-    words: list[_QueryWord] = []
-    for skeleton in list(dict.fromkeys(skeletons))[:MAX_QUERY_WORDS]:
-        word = _word(skeleton)
-        matches = _matches(word, index)
-        best = max(matches.values(), default=0.0)
-        if _is_attribute(word):
-            weight = ATTRIBUTE_WEIGHT
-        elif best >= STRONG:
-            weight = WORD_WEIGHT
-        elif _looks_like_verb(skeleton):
-            continue
-        else:
-            weight = UNKNOWN_WEIGHT
-        words.append(_QueryWord(weight, matches))
-    return words, list(dict.fromkeys(sizes))
+            for key in self._near(stem, False):
+                if _typo_between_stems(stem, key) and _one_edit(stem, key):
+                    for skeleton in self._stem_postings.get(key, ()):
+                        offer(skeleton, STEM_TYPO)
 
+    def _prefix_matches(self, text: str, offer: Callable[[str, float], None]) -> None:
+        """A cut-off word: "kurtk" for "kurtka"."""
+        if len(text) < _MIN_STEM:
+            return
+        start = bisect.bisect_right(self._sorted_words, text)
+        for skeleton in self._sorted_words[start : start + _MAX_PREFIX_WORDS]:
+            if not skeleton.startswith(text):
+                break
+            offer(skeleton, len(text) / len(skeleton) - PREFIX_PENALTY)
 
-def _rank(index: _Index, words: list[_QueryWord], sizes: list[str], skus: set[int]) -> list[int]:
-    best: dict[int, list[float]] = {}
-    for number, word in enumerate(words):
-        for skeleton, score in word.matches.items():
-            for position in index.postings[skeleton]:
-                value = score * index.entries[position].words[skeleton]
-                row = best.setdefault(position, [0.0] * len(words))
-                row[number] = max(row[number], value)
-    wanted_sizes = frozenset(sizes)
-    candidates = set(best) | set(skus)
-    if wanted_sizes:
-        candidates |= {
-            position for position, entry in enumerate(index.entries) if entry.sizes & wanted_sizes
-        }
-    total = sum(word.weight for word in words)
-    keys: list[tuple[float, float, bool, int]] = []
-    for position in candidates:
-        entry = index.entries[position]
-        row = best.get(position, [0.0] * len(words))
-        size_share = len(entry.sizes & wanted_sizes) / len(wanted_sizes) if wanted_sizes else 0.0
-        if position in skus:
-            score, exact = SKU_SCORE, 1.0
-        elif total:
-            coverage = sum(w.weight * value for w, value in zip(words, row, strict=True)) / total
-            if coverage < MIN_COVERAGE or max(row) < STRONG:
+    # --- steps 5 to 7: the query and the ranking ----------------------------------------------
+
+    def _sku_hits(self, prepared: str) -> set[int]:
+        hits: set[int] = set()
+        for chunk in (prepared, *prepared.split()):
+            hits.update(self._skus.get("".join(c for c in chunk if c.isalnum()), ()))
+        return hits
+
+    def _query(self, prepared: str) -> tuple[list[_QueryWord], list[str]]:
+        tokens = _tokens(prepared, both_forms=False)
+        skeletons: list[str] = []
+        sizes: list[str] = []
+        position = 0
+        while position < len(tokens):
+            kind, value = tokens[position]
+            position += 1
+            if kind == "size":
+                sizes.append(value)
                 continue
-            score = coverage + SIZE_BONUS * size_share
-            exact = sum(w.weight for w, value in zip(words, row, strict=True) if value >= EXACT)
-            exact /= total
-        elif size_share >= MIN_COVERAGE:
-            score = exact = size_share
-        else:
-            continue
-        keys.append((-round(score, 6), -round(exact, 6), entry.out_of_stock, position))
-    keys.sort()
-    return [position for *_, position in keys]
+            if position < len(tokens) and tokens[position][0] == "word":
+                joined = _skeleton(value + tokens[position][1])
+                if joined in self._postings:  # "t shirt", "jigar rang"
+                    skeletons.append(joined)
+                    position += 1
+                    continue
+            if len(value) >= 2 and not _is_filler(value):
+                skeletons.append(value)
+        words: list[_QueryWord] = []
+        for number, skeleton in enumerate(list(dict.fromkeys(skeletons))[:MAX_QUERY_WORDS]):
+            word = _word(skeleton)
+            matches = self._matches(word, fuzzy=number < MAX_FUZZY_WORDS)
+            best = max(matches.values(), default=0.0)
+            if _is_attribute(word):
+                weight = ATTRIBUTE_WEIGHT
+            elif best >= STRONG:
+                weight = WORD_WEIGHT
+            elif _looks_like_verb(skeleton):
+                continue
+            else:
+                weight = UNKNOWN_WEIGHT
+            words.append(_QueryWord(weight, matches))
+        return words, list(dict.fromkeys(sizes))
+
+    def _rank(self, words: list[_QueryWord], sizes: list[str], skus: set[int]) -> list[int]:
+        best: dict[int, list[float]] = {}
+        for number, word in enumerate(words):
+            for skeleton, score in word.matches.items():
+                for position in self._postings[skeleton]:
+                    value = score * self._entries[position].words[skeleton]
+                    row = best.setdefault(position, [0.0] * len(words))
+                    row[number] = max(row[number], value)
+        wanted_sizes = frozenset(sizes)
+        candidates = set(best) | skus
+        for size in wanted_sizes:
+            candidates.update(self._sizes.get(size, ()))
+        total = sum(word.weight for word in words)
+        keys: list[tuple[float, float, bool, int]] = []
+        for position in candidates:
+            entry = self._entries[position]
+            row = best.get(position, [0.0] * len(words))
+            size_share = (
+                len(entry.sizes & wanted_sizes) / len(wanted_sizes) if wanted_sizes else 0.0
+            )
+            if position in skus:
+                score, exact = SKU_SCORE, 1.0
+            elif total:
+                coverage = sum(w.weight * v for w, v in zip(words, row, strict=True)) / total
+                if coverage < MIN_COVERAGE or max(row) < STRONG:
+                    continue
+                score = coverage + SIZE_BONUS * size_share
+                exact = sum(w.weight for w, v in zip(words, row, strict=True) if v >= EXACT)
+                exact /= total
+            elif size_share >= MIN_COVERAGE:
+                score = exact = size_share
+            else:
+                continue
+            keys.append((-round(score, 6), -round(exact, 6), entry.out_of_stock, position))
+        keys.sort()
+        return [position for *_, position in keys]
+
+
+# --- the index cache ----------------------------------------------------------------------------
+
+
+class IndexCache:
+    """Built :class:`CatalogIndex` objects by key, least recently used out first, holding
+    at most ``max_products`` products and ``max_terms`` catalog words and stems in total
+    (an index bigger than that is used but not kept). Safe to use from several threads."""
+
+    def __init__(
+        self, max_products: int = DEFAULT_CACHE_PRODUCTS, max_terms: int = DEFAULT_CACHE_TERMS
+    ) -> None:
+        for name, value in (("max_products", max_products), ("max_terms", max_terms)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        self.max_products = max_products
+        self.max_terms = max_terms
+        self._indexes: OrderedDict[Hashable, CatalogIndex] = OrderedDict()
+        self._products = 0
+        self._terms = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: Hashable) -> CatalogIndex | None:
+        with self._lock:
+            index = self._indexes.get(key)
+            if index is not None:
+                self._indexes.move_to_end(key)
+            return index
+
+    def put(self, key: Hashable, index: CatalogIndex) -> CatalogIndex:
+        """Keep ``index`` under ``key`` (evicting the least recently used ones to stay in
+        the budget) and return it."""
+        if not isinstance(index, CatalogIndex):
+            raise TypeError("index must be a CatalogIndex")
+        with self._lock:
+            old = self._indexes.pop(key, None)
+            if old is not None:
+                self._products -= len(old)
+                self._terms -= old.term_count
+            if len(index) > self.max_products or index.term_count > self.max_terms:
+                return index
+            self._indexes[key] = index
+            self._products += len(index)
+            self._terms += index.term_count
+            while self._products > self.max_products or self._terms > self.max_terms:
+                _, evicted = self._indexes.popitem(last=False)
+                self._products -= len(evicted)
+                self._terms -= evicted.term_count
+            return index
+
+    def clear(self) -> None:
+        with self._lock:
+            self._indexes.clear()
+            self._products = 0
+            self._terms = 0
+
+    @property
+    def product_count(self) -> int:
+        """How many products the kept indexes hold in total."""
+        with self._lock:
+            return self._products
+
+    @property
+    def term_count(self) -> int:
+        """How many catalog words and stems the kept indexes hold in total."""
+        with self._lock:
+            return self._terms
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._indexes)
+
+
+# One cache, and so one memory budget, for the whole process.
+INDEX_CACHE = IndexCache()
 
 
 def search(products: Sequence[Product], query: str, limit: int = DEFAULT_LIMIT) -> list[Product]:
@@ -788,22 +1026,30 @@ def search(products: Sequence[Product], query: str, limit: int = DEFAULT_LIMIT) 
 
     Returns at most ``limit`` products, and an empty list when nothing in the catalog
     is relevant (see the module documentation for the method). Pure and deterministic:
-    the same products and query always give the same list.
+    the same products and query always give the same list. The index built for
+    ``products`` is kept in :data:`INDEX_CACHE`; code that knows a catalog's version
+    (``TenantScope``) keys the cache by it instead of by the products themselves.
     """
-    if not isinstance(query, str):
-        raise TypeError("query must be a string")
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-        raise ValueError("limit must be a positive integer")
+    _check_arguments(query, limit)
     catalog = tuple(products)
     if not all(isinstance(product, Product) for product in catalog):
         raise TypeError("products must be Product objects")
-    prepared = _prepare(query[:MAX_QUERY_CHARACTERS])
-    if not catalog or not prepared.strip():
+    if not catalog:
         return []
-    index = _index(catalog)
-    words, sizes = _query(prepared, index)
-    ranked = _rank(index, words, sizes, _sku_hits(prepared, index))
-    return [catalog[position] for position in ranked[:limit]]
+    key = ("products", catalog)
+    index = INDEX_CACHE.get(key) or INDEX_CACHE.put(key, CatalogIndex(catalog))
+    # A cached index may hold equal copies: return the caller's own objects.
+    return [catalog[position] for position in index.positions(query, limit)]
 
 
-__all__ = ["DEFAULT_LIMIT", "MAX_QUERY_CHARACTERS", "search"]
+__all__ = [
+    "DEFAULT_CACHE_PRODUCTS",
+    "DEFAULT_CACHE_TERMS",
+    "DEFAULT_LIMIT",
+    "INDEX_CACHE",
+    "MAX_FUZZY_WORDS",
+    "MAX_QUERY_CHARACTERS",
+    "CatalogIndex",
+    "IndexCache",
+    "search",
+]

@@ -29,6 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from suniylash_ai.catalog.products import (
+    FIELD_SEPARATOR,
     MAX_ALIAS_LENGTH,
     MAX_ALIASES,
     MAX_CATEGORY_LENGTH,
@@ -40,14 +41,15 @@ from suniylash_ai.catalog.products import (
     TIYIN_PER_SOM,
     Product,
     clean_sku,
-    has_control_characters,
+    has_invisible_characters,
     sku_key,
 )
 
 COLUMNS = ("sku", "name", "aliases", "category", "price_som", "stock", "unit")
 REQUIRED_COLUMNS = ("sku", "name", "price_som")
 ALIAS_SEPARATOR = ";"
-# Limits that keep one import (and every later search over it) small and quick.
+# Limits on one import file. They bound memory and import time; how fast search is
+# depends on the catalog's vocabulary as well (see matching.py).
 MAX_CSV_CHARACTERS = 5_000_000
 MAX_PRODUCTS = 10_000
 _DELIMITERS = (",", ";", "\t")
@@ -56,6 +58,10 @@ _DELIMITERS = (",", ";", "\t")
 _GROUP_SPACES_RE = re.compile(r"(?<=\d)[ \u00a0\u202f\u2009](?=\d{3}(?:\D|$))")
 _DIGITS_RE = re.compile(r"[0-9]+")
 _SHOWN_VALUE = 40
+_INVISIBLE_MESSAGE = (
+    "contains a line break, tab or invisible character (such as a zero-width space or a "
+    "text-direction mark)"
+)
 
 
 @dataclass(frozen=True)
@@ -128,13 +134,20 @@ class _Row:
         self.ok = False
 
     def text(self, column: str, max_length: int, *, required: bool) -> str:
+        """A text cell; the columns of this kind all appear in search results."""
         value = self.value(column)
         if required and not value:
             self.problem(column, "is empty")
         elif len(value) > max_length:
             self.problem(column, f"is longer than {max_length} characters")
-        elif has_control_characters(value):
-            self.problem(column, "contains a line break, tab or other control character")
+        elif has_invisible_characters(value):
+            self.problem(column, _INVISIBLE_MESSAGE)
+        elif FIELD_SEPARATOR in value:
+            self.problem(
+                column,
+                f"contains {FIELD_SEPARATOR!r}, which separates fields in the assistant's "
+                "search results; use '/' instead",
+            )
         return value
 
     def whole_number(self, column: str, *, minimum: int, maximum: int, what: str) -> int | None:
@@ -178,8 +191,8 @@ def _parse_header(cells: list[str], line: int, issues: list[CatalogIssue]) -> di
 
 def _aliases(row: _Row) -> tuple[str, ...]:
     raw = row.value("aliases")
-    if has_control_characters(raw):
-        row.problem("aliases", "contains a line break, tab or other control character")
+    if has_invisible_characters(raw):
+        row.problem("aliases", _INVISIBLE_MESSAGE)
         return ()
     aliases: list[str] = []
     seen: set[str] = set()

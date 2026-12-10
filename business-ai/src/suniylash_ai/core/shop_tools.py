@@ -5,24 +5,45 @@ Safety rules:
 
 - Names, prices and totals come only from the tenant's catalog (``TenantScope``); the
   order schema has no price field at all, so the model can never set a price.
-- ``create_order`` creates nothing until ``confirmed`` is true. Called with false, it
-  checks the order and returns the summary and total for the customer to confirm, as an
-  ``is_error`` result so the model cannot mistake it for a placed order.
+- ``create_order`` creates an order only for what the customer saw and confirmed:
+
+  * Every checked order has a fingerprint: sha256 over its lines (SKU, quantity and
+    catalog price), the name, phone, address and note.
+  * ``confirmed=false`` saves the fingerprint as a preview for this conversation and
+    returns the summary and total for the customer to confirm, as an ``is_error`` result
+    so the model cannot mistake it for a placed order.
+  * ``confirmed=true`` creates the order only if a preview with the same fingerprint
+    exists (nothing changed since: items, prices, details) and the customer has written
+    since that preview (their answer), so the model cannot confirm on their behalf in
+    the same turn. Otherwise it returns the fresh summary to show, again as a preview.
+  * An order already created from the same fingerprint in the conversation (in the last
+    24 hours) is never created again: the call returns its number instead.
 - Every problem the model can fix (unknown SKU, too few in stock, bad phone number, ...)
   comes back as one ``is_error`` result that lists them all with what to do next.
 - The audit log never holds a customer's full phone number: :func:`redact_order_input`
-  masks it (``+998 ** *** ** 67``), also inside the name, address and note. Nothing
-  here writes to the application log.
+  masks the phone field (``+998 ** *** ** 34``), and the registry masks phone-like
+  numbers in every other audited value. Nothing here writes to the application log.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 from typing import Any
 
-from suniylash_ai.catalog import Product, format_som, sku_key
-from suniylash_ai.core.tools import Tool, ToolContext, ToolRegistry, ToolResult
+from suniylash_ai.catalog import CURRENCY, Product, format_som, sku_key
+from suniylash_ai.catalog.products import FIELD_SEPARATOR
+from suniylash_ai.core.tools import (
+    HANDOFF_TOOL_NAME,
+    Tool,
+    ToolContext,
+    ToolRegistry,
+    ToolResult,
+    mask_phone_numbers,
+)
 from suniylash_ai.storage.models import MAX_CUSTOMER_NAME_LENGTH
 from suniylash_ai.storage.repo import MAX_TOTAL_AMOUNT
 
@@ -32,17 +53,22 @@ SHOP_TOOL_NAMES = (SEARCH_CATALOG, CREATE_ORDER)
 
 DEFAULT_SEARCH_LIMIT = 5
 MAX_SEARCH_LIMIT = 10
-MAX_QUERY_LENGTH = 200
+# A search is a few keywords; longer input is refused with a hint (it is also cheaper).
+MAX_QUERY_LENGTH = 100
+MAX_QUERY_WORDS = 10
 MAX_QUANTITY = 100
 MAX_ORDER_LINES = 20
 MAX_ADDRESS_LENGTH = 500
 MAX_NOTE_LENGTH = 1000
+# An order with the same fingerprint in the same conversation within this time is the
+# same order: it is never created twice.
+ORDER_REPEAT_WINDOW = timedelta(hours=24)
+# How long a summary the customer was shown can still be confirmed.
+PREVIEW_VALID_FOR = timedelta(hours=24)
 UZ_COUNTRY_CODE = "998"
 _DIGITS = frozenset("0123456789")
 # A phone number as typed: an optional leading +, then digits, spaces, dashes, brackets.
 _PHONE_RE = re.compile(r"\+?[0-9\s()\-]+")
-# Something in free text that may be a phone number; masked if it has 9+ digits.
-_PHONE_IN_TEXT_RE = re.compile(r"\+?[0-9][0-9\s()\-]{7,}[0-9]")
 _SHOWN_SKU = 64
 
 NO_MATCH_TEXT = (
@@ -60,8 +86,9 @@ def normalize_uz_phone(value: str) -> str | None:
     """An Uzbek phone number as ``+998XXXXXXXXX``, or None if ``value`` is not one.
 
     Accepts the 9 local digits or 998 and the 9 digits, with an optional leading +,
-    spaces, dashes and brackets: "90 123 45 67", "+998 (90) 123-45-67". A local number
-    starting with 0 or 1, or of one repeated digit, is refused as a placeholder.
+    spaces, dashes and brackets: "99 000 12 34", "+998 (99) 000-12-34" (made-up). A
+    local number starting with 0 or 1, or of one repeated digit, is refused as a
+    placeholder.
     """
     if not isinstance(value, str):
         return None
@@ -81,17 +108,18 @@ def normalize_uz_phone(value: str) -> str | None:
 
 
 def format_phone(phone: str) -> str:
-    """A normalized number for people: ``+998 90 123 45 67``."""
+    """A normalized number for people: ``+998 99 000 12 34``."""
     local = phone[4:]
     return f"+998 {local[:2]} {local[2:5]} {local[5:7]} {local[7:]}"
 
 
 def mask_phone(phone: str) -> str:
-    """A normalized number with all but the last two digits hidden: ``+998 ** *** ** 67``."""
+    """A normalized number with all but the last two digits hidden: ``+998 ** *** ** 34``."""
     return f"+998 ** *** ** {phone[-2:]}"
 
 
 def _mask_value(value: Any) -> str:
+    """The customer_phone field as audited, whatever the model sent in it."""
     if isinstance(value, int) and not isinstance(value, bool):
         value = str(value)
     if not isinstance(value, str):
@@ -99,44 +127,21 @@ def _mask_value(value: Any) -> str:
     normalized = normalize_uz_phone(value)
     if normalized is not None:
         return mask_phone(normalized)
-    digits = [char for char in value if char in _DIGITS]
+    digits = [char for char in value if char.isdecimal()]
     return "***" + "".join(digits[-2:]) if len(digits) > 4 else "***"
 
 
-def mask_phone_numbers(text: str) -> str:
-    """``text`` with every run of 9 or more digits that may be a phone number masked."""
-
-    def mask(match: re.Match[str]) -> str:
-        found = match.group()
-        return _mask_value(found) if sum(c in _DIGITS for c in found) >= 9 else found
-
-    return _PHONE_IN_TEXT_RE.sub(mask, text)
-
-
 def redact_order_input(tool_input: dict[str, Any]) -> dict[str, Any]:
-    """What the audit log keeps of a ``create_order`` call: the phone masked, and any
-    phone number inside the name, address or note masked too. Handles any input shape,
-    since the audit is written before the input is checked."""
+    """What the audit log keeps of a ``create_order`` call: the phone field masked,
+    whatever its shape (the audit is written before the input is checked). Phone
+    numbers in other fields are masked by the registry's general pass."""
     redacted = dict(tool_input)
     if "customer_phone" in redacted:
         redacted["customer_phone"] = _mask_value(redacted["customer_phone"])
-    for key in ("customer_name", "delivery_address", "note"):
-        value = redacted.get(key)
-        if isinstance(value, str):
-            redacted[key] = mask_phone_numbers(value)
-        elif key in redacted and value is not None:
-            redacted[key] = "***"
     return redacted
 
 
 # --- search_catalog ---------------------------------------------------------------------
-
-
-def _money(amount: int, currency: str) -> str:
-    """An amount in the smallest unit, as customers read it ("89 000 so'm")."""
-    if currency == "UZS":
-        return format_som(amount)
-    return f"{amount / 100:,.2f} {currency}".replace(",", " ")
 
 
 def _stock(product: Product) -> str:
@@ -145,28 +150,36 @@ def _stock(product: Product) -> str:
     return "out of stock" if product.stock == 0 else f"in stock: {product.stock}"
 
 
+def _cell(text: str) -> str:
+    """One field of a result line: on one line, without the ``|`` between fields.
+    Catalog import refuses both already; this keeps any other source from faking a
+    field (a name such as "Kurtka | 1 so'm | in stock: 999")."""
+    return " ".join(text.replace(FIELD_SEPARATOR, "/").split())
+
+
 def product_line(product: Product) -> str:
     """One compact search result line for the model."""
-    price = _money(product.price_tiyin, product.currency)
+    price = format_som(product.price_tiyin)
     if product.unit:
-        price = f"{price} per {product.unit}"
-    return f"- {product.sku} | {product.name} | {price} | {_stock(product)}"
+        price = f"{price} per {_cell(product.unit)}"
+    return f"- {_cell(product.sku)} | {_cell(product.name)} | {price} | {_stock(product)}"
 
 
-def _search_catalog(tool_input: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def _search_catalog(tool_input: dict[str, Any], ctx: ToolContext) -> ToolResult:
     query = " ".join(tool_input["query"].split())
     limit = tool_input.get("limit", DEFAULT_SEARCH_LIMIT)
     if not query:
         return ToolResult("query is empty: pass a few keywords, such as the product type.", True)
-    if len(query) > MAX_QUERY_LENGTH:
+    if len(query) > MAX_QUERY_LENGTH or len(query.split()) > MAX_QUERY_WORDS:
         return ToolResult(
-            f"query is longer than {MAX_QUERY_LENGTH} characters: pass a few keywords, "
-            "such as the product type, colour and size, not the whole message.",
+            f"query is too long (more than {MAX_QUERY_LENGTH} characters or "
+            f"{MAX_QUERY_WORDS} words): pass a few keywords, such as the product type, "
+            "colour and size, not the whole message.",
             is_error=True,
         )
     if not 1 <= limit <= MAX_SEARCH_LIMIT:
         return ToolResult(f"limit must be from 1 to {MAX_SEARCH_LIMIT}.", is_error=True)
-    products = ctx.scope.search_products(query, limit)
+    products = await ctx.scope.search_products_async(query, limit)
     if not products:
         return ToolResult(NO_MATCH_TEXT)
     lines = [f"Found {len(products)}, best match first (SKU | name | price | stock):"]
@@ -181,7 +194,8 @@ SEARCH_TOOL = Tool(
         "Search this shop's product catalog. Call it before you say anything about a "
         "product, its price, size or stock. query: a few keywords in the customer's own "
         "words, such as the product type, colour and size, for example 'qora krossovka 42' "
-        "or 'шоколадный торт'; Uzbek (Latin or Cyrillic), Russian and English all work. "
+        "or 'шоколадный торт' (at most 10 words); Uzbek (Latin or Cyrillic), Russian and "
+        "English all work. "
         f"limit: how many products to return, 1 to {MAX_SEARCH_LIMIT} (default "
         f"{DEFAULT_SEARCH_LIMIT}). Returns the matching products, best first, each with "
         "its SKU, name, price, unit and stock, or says that nothing was found."
@@ -264,9 +278,6 @@ def _order_lines(
             )
         else:
             lines.append((product, quantity))
-    currencies = {product.currency for product, _ in lines}
-    if len(currencies) > 1:
-        problems.append("these products have different currencies; order them separately.")
     return lines
 
 
@@ -282,15 +293,14 @@ def _text_field(
 def _summary(
     lines: list[tuple[Product, int]], total: int, name: str, phone: str, address: str, note: str
 ) -> str:
-    currency = lines[0][0].currency
     rows = ["Order summary:"]
     for product, quantity in lines:
-        unit_price = _money(product.price_tiyin, currency)
-        line_total = _money(product.price_tiyin * quantity, currency)
+        unit_price = format_som(product.price_tiyin)
+        line_total = format_som(product.price_tiyin * quantity)
         rows.append(
             f"- {quantity} x {product.name} [{product.sku}]: {unit_price} each = {line_total}"
         )
-    rows.append(f"Total: {_money(total, currency)}")
+    rows.append(f"Total: {format_som(total)}")
     rows.append(f"Name: {name}")
     rows.append(f"Phone: {format_phone(phone)}")
     if address:
@@ -308,6 +318,69 @@ def _order_note(address: str, note: str) -> str | None:
         f"Customer note: {note}" if note else "",
     ]
     return "\n".join(part for part in parts if part) or None
+
+
+def order_fingerprint(
+    lines: list[tuple[Product, int]], name: str, phone: str, address: str, note: str
+) -> str:
+    """sha256 (hex) of a checked order: its lines (SKU key, quantity, catalog price and
+    currency, sorted), the customer's name, normalized phone, address and note. Any
+    change to items, prices or details gives another fingerprint."""
+    payload = {
+        "lines": sorted(
+            [sku_key(product.sku), quantity, product.price_tiyin, product.currency]
+            for product, quantity in lines
+        ),
+        "name": name,
+        "phone": phone,
+        "address": address,
+        "note": note,
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+_SHOW_AND_ASK = (
+    "Show the customer the order summary and total, and ask them to confirm first. When "
+    f"they clearly say yes, call {CREATE_ORDER} again with the same details and "
+    "confirmed=true."
+)
+_NOT_CONFIRMED = f"Order not created yet: the customer has not confirmed it. {_SHOW_AND_ASK}"
+_NOT_SEEN = (
+    "Order not created: the customer has not confirmed this exact order. It is new, or "
+    "something changed since the summary they saw (items, prices or details). " + _SHOW_AND_ASK
+)
+_NOT_ANSWERED = (
+    "Order not created: the customer has not answered the summary yet. Send it to them "
+    f"and wait for their reply; call {CREATE_ORDER} with confirmed=true only after they "
+    "clearly say yes."
+)
+
+
+def _already_exists(order_id: int) -> ToolResult:
+    return ToolResult(
+        f"Order #{order_id} already exists with exactly these items and details, so no new "
+        f"order was created. Give the customer the order number #{order_id}. If they want "
+        f"to change or cancel it, call {HANDOFF_TOOL_NAME}."
+    )
+
+
+def _preview(intro: str, summary: str, orders_in_chat: list[int]) -> ToolResult:
+    parts = [intro]
+    if orders_in_chat:
+        numbers = ", ".join(f"#{number}" for number in orders_in_chat)
+        parts.append(
+            f"This chat already has order {numbers}. If the customer wants to change or "
+            f"cancel it, do not create another order: call {HANDOFF_TOOL_NAME}."
+        )
+    parts.append(summary)
+    return ToolResult("\n\n".join(parts), is_error=True)
+
+
+def _save_preview(ctx: ToolContext, fingerprint: str, total: int, now: datetime) -> None:
+    scope = ctx.scope
+    latest = scope.latest_customer_message_id()
+    scope.save_order_preview(fingerprint, total, after_message_id=latest, now=now)
 
 
 def _create_order(tool_input: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -333,15 +406,27 @@ def _create_order(tool_input: dict[str, Any], ctx: ToolContext) -> ToolResult:
             f"Order not created. Fix this, then call {CREATE_ORDER} again:\n{listing}", True
         )
     summary = _summary(lines, total, name, phone, address, note)
+    fingerprint = order_fingerprint(lines, name, phone, address, note)
+    scope, now = ctx.scope, ctx.now
+    existing = scope.find_confirmed_order(fingerprint, since=now - ORDER_REPEAT_WINDOW)
+    if existing is not None:
+        return _already_exists(existing)
+    orders_in_chat = scope.confirmed_order_ids(since=now - ORDER_REPEAT_WINDOW)
     if tool_input["confirmed"] is not True:
-        return ToolResult(
-            "Order not created yet: the customer has not confirmed it. Show the customer the "
-            "order summary and total, and ask them to confirm first. When they clearly say "
-            f"yes, call {CREATE_ORDER} again with the same details and confirmed=true.\n\n"
-            + summary,
-            is_error=True,
-        )
-    order_id = ctx.scope.create_order(
+        _save_preview(ctx, fingerprint, total, now)
+        return _preview(_NOT_CONFIRMED, summary, orders_in_chat)
+    preview = scope.find_order_preview(fingerprint, since=now - PREVIEW_VALID_FOR)
+    if preview is None:  # never shown, or the order changed since: show this one first
+        _save_preview(ctx, fingerprint, total, now)
+        return _preview(_NOT_SEEN, summary, orders_in_chat)
+    latest = scope.latest_customer_message_id()
+    answered = latest is not None and (
+        preview.after_message_id is None or latest > preview.after_message_id
+    )
+    if not answered:  # the model must not confirm in the customer's place
+        return _preview(_NOT_ANSWERED, summary, orders_in_chat)
+    order_id, created = scope.confirm_order_preview(
+        preview.id,
         [
             {
                 "sku": product.sku,
@@ -352,11 +437,14 @@ def _create_order(tool_input: dict[str, Any], ctx: ToolContext) -> ToolResult:
             for product, quantity in lines
         ],
         total,
-        currency=lines[0][0].currency,
+        currency=CURRENCY,
         customer_name=name,
         customer_phone=phone,
         note=_order_note(address, note),
+        now=now,
     )
+    if not created:
+        return _already_exists(order_id)
     # Stock is not decremented: the real stock source arrives with the 1C and Google
     # Sheets integrations, and a manager confirms each order before it ships.
     return ToolResult(
@@ -374,9 +462,10 @@ ORDER_TOOL = Tool(
         "Uzbek number, +998 and 9 digits or just the 9 digits. First call it with "
         "confirmed=false: nothing is created, and it returns the checked order summary with "
         "the total, marked as an error so it is never taken for a placed order. Show that "
-        "summary and total to the customer and ask them to confirm. Only after they clearly "
-        "say yes, call it again with the same details and confirmed=true; it returns the "
-        "order number."
+        "summary and total to the customer and ask them to confirm. Only after they reply "
+        "and clearly say yes, call it again with the same details and confirmed=true; it "
+        "returns the order number. It never creates the same order twice; to change or "
+        "cancel an order that has a number, call handoff_to_human."
     ),
     input_schema={
         "type": "object",
@@ -451,6 +540,7 @@ __all__ = [
     "SHOP_TOOLS",
     "SHOP_TOOL_NAMES",
     "format_phone",
+    "order_fingerprint",
     "mask_phone",
     "mask_phone_numbers",
     "normalize_uz_phone",

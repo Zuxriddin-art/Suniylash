@@ -6,6 +6,7 @@ import asyncio
 import copy
 import inspect
 import json
+import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,11 +15,13 @@ import pytest
 from suniylash_ai.core.message import ConversationStatus
 from suniylash_ai.core.tools import (
     AUDIT_MAX_STRING,
+    HANDOFF_TOOL,
     TenantScope,
     Tool,
     ToolContext,
     ToolRegistry,
     ToolResult,
+    mask_phone_numbers,
 )
 from suniylash_ai.storage import Repository
 
@@ -509,12 +512,19 @@ def test_tenant_scope_cannot_reach_another_tenant(repo: Repository) -> None:
 def test_tenant_scope_methods_take_no_tenant_id() -> None:
     public = [name for name in dir(TenantScope) if not name.startswith("_")]
     assert sorted(public) == [
+        "confirm_order_preview",
+        "confirmed_order_ids",
         "conversation_id",
         "create_order",
+        "find_confirmed_order",
+        "find_order_preview",
         "get_products",
+        "latest_customer_message_id",
         "list_orders",
         "log_audit",
+        "save_order_preview",
         "search_products",
+        "search_products_async",
         "set_conversation_status",
         "tenant_id",
     ]
@@ -705,3 +715,81 @@ def test_a_failing_hook_audits_no_input(ctx: ToolContext, redact: Any, error: st
 def test_redact_audit_must_be_callable() -> None:
     with pytest.raises(TypeError):
         ToolRegistry().register(redacting_tool(redact="mask"))
+
+
+# --- phone numbers never reach the audit log --------------------------------------------------
+
+LOCAL_DIGITS = "990001234"  # made-up
+
+
+def digits_of(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False)
+    return "".join(str(unicodedata.decimal(c)) for c in text if c.isdecimal())
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Tel +998 99 000 12 34", "Tel ***34"),
+        ("Tel 99.000.12.34", "Tel ***34"),
+        ("Tel 99/000/12/34", "Tel ***34"),
+        ("+998.99.000.12.34", "***34"),
+        ("99_000_12_34", "***34"),
+        ("Tel 99\u2013000\u201312\u201334", "Tel ***34"),  # en dashes
+        ("+998 99\u2014000\u201412\u201434", "***34"),  # em dashes
+        ("tel:\u00a099\u00a0000\u00a012\u00a034", "tel:\u00a0***34"),  # no-break spaces
+        ("\uff19\uff19\uff10\uff10\uff10\uff11\uff12\uff13\uff14", "***34"),  # full-width
+        ("\u0669\u0669\u0660\u0660\u0660\u0661\u0662\u0663\u0664", "***34"),  # Arabic-Indic
+        ("(99) 000-12-34 uyda", "(***34 uyda"),
+        ("Narxi 450 000 so'm, 2 ta, 42-razmer", "Narxi 450 000 so'm, 2 ta, 42-razmer"),
+        ("Uy 12, kvartira 34, 1 250 000 so'm", "Uy 12, kvartira 34, 1 250 000 so'm"),
+    ],
+)
+def test_mask_phone_numbers(text: str, expected: str) -> None:
+    assert mask_phone_numbers(text) == expected
+
+
+def test_every_audited_value_of_every_tool_is_masked(ctx: ToolContext) -> None:
+    registry = ToolRegistry([make_tool(), make_tool("create_order", schema=EMPTY_SCHEMA)])
+    phone = "+998 99 000 12 34"
+    cases = [
+        ("search_catalog", {"query": f"kepka {phone}"}, ["search_catalog"], "ok"),
+        ("search_catalog", {"query": "x", "tags": [f"tel {phone}"]}, ["search_catalog"], "ok"),
+        ("search_catalog", {"query": "x", phone: 1}, ["search_catalog"], "invalid_input"),
+        ("search_catalog", {"query": 998990001234}, ["search_catalog"], "invalid_input"),
+        ("made_up_tool", {"note": "99.000.12.34"}, ["search_catalog"], "not_available"),
+        ("create_order", {"phone": phone}, ["search_catalog"], "not_available"),
+        (phone, {"x": 1}, ["search_catalog"], "not_available"),  # a phone as the tool name
+    ]
+    for name, tool_input, enabled, status in cases:
+        result, audit = execute(registry, name, tool_input, ctx, enabled)
+        assert audit["status"] == status, (name, tool_input)
+        assert LOCAL_DIGITS not in digits_of(audit), (name, tool_input)
+        assert LOCAL_DIGITS not in digits_of(result.content), (name, tool_input)
+
+
+def test_masking_happens_before_long_strings_are_cut(ctx: ToolContext) -> None:
+    registry = ToolRegistry([make_tool()])
+    query = "a" * (AUDIT_MAX_STRING - 8) + " 99 000 12 34"  # the cut falls inside the number
+    _, audit = execute(registry, "search_catalog", {"query": query}, ctx, ["search_catalog"])
+    assert audit["input"]["query"].endswith("***34")
+    assert LOCAL_DIGITS[:6] not in digits_of(audit)
+
+
+def test_handoff_note_is_masked_in_both_audit_rows(repo: Repository, ctx: ToolContext) -> None:
+    registry = ToolRegistry([HANDOFF_TOOL])
+    note = "Mijoz qo'ng'iroq so'radi: +998 (99) 000-12-34"
+    _, audit = execute(
+        registry,
+        "handoff_to_human",
+        {"reason": "customer_asked", "note": note},
+        ctx,
+        ["handoff_to_human"],
+    )
+    ctx.scope.log_audit("tool_call", audit)
+    rows = repo.list_audit(ctx.tenant_id)
+    assert sorted(row.action for row in rows) == ["handoff", "tool_call"]
+    (handoff,) = [row for row in rows if row.action == "handoff"]
+    assert handoff.details["note"] == "Mijoz qo'ng'iroq so'radi: ***34"
+    for row in rows:
+        assert LOCAL_DIGITS not in digits_of(row.details)

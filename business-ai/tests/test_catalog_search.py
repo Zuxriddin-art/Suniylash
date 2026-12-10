@@ -181,6 +181,32 @@ def test_small_typos(query: str, expected: str) -> None:
     assert top(query) == expected
 
 
+TV = [Product(sku="TV-1", name="Televizor", price_tiyin=100)]
+
+
+@pytest.mark.parametrize(
+    ("query", "found"),
+    [
+        # Every kind of one typo is found.
+        ("televizir", True),  # a wrong letter
+        ("televzor", True),  # a missing letter
+        ("televitzor", True),  # an extra letter
+        ("televzior", True),  # two letters swapped
+        # Two typos (words of seven letters or more): two extra letters, or an extra
+        # letter and a wrong or missing one ...
+        ("tealevizoar", True),
+        ("tealevizar", True),
+        ("tealevzor", True),
+        # ... but not two wrong or missing letters (see step 4 of the method).
+        ("tilevizar", False),
+        ("tilevzor", False),
+        ("tlevzor", False),
+    ],
+)
+def test_typo_coverage_is_as_documented(query: str, found: bool) -> None:
+    assert (skus(query, products=TV) == ["TV-1"]) is found
+
+
 @pytest.mark.parametrize(
     ("query", "expected"),
     [

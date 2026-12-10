@@ -59,9 +59,19 @@ business-ai/
 - **Fakes first**: every integration has an in-memory fake used by tests and by a
   `DEMO_MODE=1` run, so the whole flow works with no real accounts.
 - **Prompt caching** on the tenant system prompt and knowledge to keep cost low.
-- **Audit log**: every tool call and handoff is stored for the admin panel. A tool can
-  redact its input first; `create_order` masks the customer's phone number.
+- **Audit log**: every tool call and handoff is stored for the admin panel. Phone-like
+  numbers (nine digits or more) are masked in everything stored, for every tool, keeping
+  the last two digits; a tool can redact more first (`create_order` masks its phone
+  field).
+- **Orders** take two steps. `create_order` with `confirmed=false` returns the summary
+  and saves its fingerprint (items, catalog prices, name, phone, address, note) in
+  `order_previews`. `confirmed=true` creates the order only for that exact fingerprint
+  and only after a newer customer message, so a summary and its "yes" are never in the
+  same turn. Confirming again returns the same order number; changes and cancellations
+  go to a person (`handoff_to_human`).
 - **Catalog search** is plain Python (no LLM call): one Latin "skeleton" spelling for
   Uzbek Latin/Cyrillic, Russian and English, stems, typo tolerance and a minimum score, so
   a product the shop does not sell gives no result. The method is documented in
-  `catalog/matching.py`.
+  `catalog/matching.py`. A tenant's prepared catalog is cached by catalog version (every
+  import that changes the catalog bumps it) within a process-wide budget, and the
+  search runs in a worker thread, off the event loop.

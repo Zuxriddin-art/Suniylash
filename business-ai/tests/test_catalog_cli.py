@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from suniylash_ai.catalog import Product
+from suniylash_ai.catalog import Product, cli
 from suniylash_ai.catalog.cli import EXIT_BAD_FILE, EXIT_ERROR, EXIT_OK, main
 from suniylash_ai.config import Settings
 from suniylash_ai.storage import Repository, init_db, make_engine, make_session_factory
@@ -145,7 +145,7 @@ def test_output_holds_no_prices_and_no_other_tenant(
     ("content", "code", "fragment"),
     [
         (b"sku,name,price_som\nA,Caf\xe9,100\n", EXIT_BAD_FILE, "is not UTF-8 text"),
-        ("﻿sku,name,price_som\nA,Olma,100\n".encode(), EXIT_OK, ""),
+        ("\ufeffsku,name,price_som\nA,Olma,100\n".encode(), EXIT_OK, ""),
         (b"", EXIT_BAD_FILE, "the file is empty"),
     ],
 )
@@ -211,3 +211,44 @@ def test_module_entry_point(tmp_path: Path) -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert "Added 2, updated 0, unchanged 0, deactivated 0." in completed.stdout
+
+
+def test_a_file_too_large_is_refused_without_reading_it_all(
+    database: tuple[Settings, Repository], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, repo = database
+    path = write(tmp_path, SMALL_CSV)
+    monkeypatch.setattr(cli, "MAX_FILE_BYTES", len(SMALL_CSV.encode()) - 1)
+    code, out, err = run_cli(settings, "import", "--tenant", "demo-shop", str(path))
+    assert (code, out) == (EXIT_BAD_FILE, "")
+    assert err == f"error: catalog.csv is larger than {len(SMALL_CSV.encode()) - 1} bytes\n"
+    assert repo.list_products(tenant(repo, "demo-shop")) == []
+    monkeypatch.setattr(cli, "MAX_FILE_BYTES", len(SMALL_CSV.encode()))
+    assert run_cli(settings, "import", "--tenant", "demo-shop", str(path))[0] == EXIT_OK
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need a POSIX system")
+def test_a_named_pipe_is_refused_without_waiting(
+    database: tuple[Settings, Repository], tmp_path: Path
+) -> None:
+    settings, _ = database
+    pipe = tmp_path / "catalog.csv"
+    os.mkfifo(pipe)  # nobody writes to it: reading it would wait for ever
+    code, _, err = run_cli(settings, "import", "--tenant", "demo-shop", str(pipe))
+    assert (code, err) == (EXIT_BAD_FILE, "error: catalog.csv is not a regular file\n")
+
+
+@pytest.mark.skipif(not Path("/dev/zero").exists(), reason="needs /dev/zero")
+def test_a_device_is_refused(database: tuple[Settings, Repository]) -> None:
+    settings, _ = database
+    code, _, err = run_cli(settings, "import", "--tenant", "demo-shop", "/dev/zero")
+    assert (code, err) == (EXIT_BAD_FILE, "error: zero is not a regular file\n")
+
+
+def test_a_directory_is_refused(database: tuple[Settings, Repository], tmp_path: Path) -> None:
+    settings, _ = database
+    folder = tmp_path / "catalogs"
+    folder.mkdir()
+    code, _, err = run_cli(settings, "import", "--tenant", "demo-shop", str(folder))
+    assert code in (EXIT_BAD_FILE, EXIT_ERROR)  # refused when opened, or after
+    assert err.startswith(("error: catalogs is not a regular file", "error: cannot read "))

@@ -4,6 +4,10 @@ All datetimes are written as UTC. Rows that belong to a conversation carry both
 ``tenant_id`` and ``conversation_id`` and reference ``conversations(id, tenant_id)``
 together, so the database itself refuses a row that mixes two tenants. Product rows are
 never deleted: past orders name their SKUs.
+
+There are no migrations yet: ``init_db`` creates missing tables (so new tables such as
+``catalogs`` and ``order_previews`` appear in existing development databases) but never
+adds columns to existing ones.
 """
 
 from __future__ import annotations
@@ -189,3 +193,38 @@ class ProductRow(Base):
     unit: Mapped[str] = mapped_column(String(MAX_UNIT_LENGTH), nullable=False, default="")
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     updated_at: Mapped[datetime] = _utc_column()
+
+
+class CatalogRow(Base):
+    """A tenant's catalog version. Every import that changes a product bumps it, so a
+    cached copy of the catalog knows when it is out of date."""
+
+    __tablename__ = "catalogs"
+
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = _utc_column()
+
+
+class OrderPreviewRow(Base):
+    """An order summary the customer was shown to confirm (``create_order`` with
+    confirmed=false), identified by its fingerprint, and the order it became."""
+
+    __tablename__ = "order_previews"
+    __table_args__ = (
+        _conversation_fk(),
+        Index("ix_order_previews_lookup", "tenant_id", "conversation_id", "fingerprint"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), nullable=False)
+    conversation_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    # sha256 hex of the checked order: lines with catalog prices, name, phone, address, note.
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    total: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = _utc_column()
+    # The customer's latest message when the summary was made. The order is created only
+    # after a newer customer message (their answer), never in the same turn.
+    preview_after_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

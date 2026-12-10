@@ -32,12 +32,17 @@ do you have X?" and takes orders only from it, through two tools:
 
 - `search_catalog` finds products from the customer's words in Uzbek (Latin or
   Cyrillic), Russian (also typed in Latin letters) or English, with typos, sizes and
-  filler words ("qora krossovka 42 bormi?"). When nothing fits, it says so, so the
-  assistant never offers a product the shop does not sell.
+  filler words ("qora krossovka 42 bormi?"). It takes a few keywords (at most 100
+  characters or 10 words). When nothing fits, it says so, so the assistant never offers
+  a product the shop does not sell.
 - `create_order` takes SKUs and quantities; names, prices and the total always come from
-  the catalog. It creates nothing until the customer has confirmed the summary and total.
-  It checks stock, but does not reduce it yet (stock will come from 1C or Google Sheets).
-  The customer's phone number is masked in the audit log.
+  the catalog. It works in two steps: first it returns the summary and total for the
+  customer to see; the order is created only when that exact order (same items, prices
+  and details) is confirmed after the customer has answered. A repeated confirmation
+  gives the same order number, never a second order; to change or cancel an order, the
+  assistant hands the chat to a person. It checks stock, but does not reduce it yet
+  (stock will come from 1C or Google Sheets).
+- Phone numbers are masked in the audit log, in every tool's input.
 
 Turn them on for a business in its tenant settings: `"tools": ["search_catalog",
 "create_order"]`.

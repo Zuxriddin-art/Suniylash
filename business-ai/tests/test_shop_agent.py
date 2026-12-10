@@ -233,3 +233,152 @@ def test_disabled_order_tool_is_not_offered_or_run(repo: Repository) -> None:
     (entry,) = [e for e in repo.list_audit(tenant_id) if e.action == "tool_call"]
     assert entry.details["status"] == "not_available"
     assert entry.details["input"]["customer_phone"] == "+998 ** *** ** 34"
+
+
+ORDER = {
+    "items": [{"sku": "SNEAKER-BLK-40", "quantity": 2}],
+    "customer_name": "Aziza Demo",
+    "customer_phone": PHONE_TYPED,
+    "delivery_address": "Chilonzor tumani, 9-kvartal",
+}
+
+
+def order_number(request: LLMRequest) -> str:
+    result = last_tool_result(request)
+    assert "is_error" not in result
+    number = re.search(r"Order #(\d+) created", result["content"])
+    assert number is not None
+    return number.group(1)
+
+
+def place_order_script() -> list[Any]:
+    """Two turns: the summary to confirm, then the customer's yes and the order number."""
+    return [
+        fake_tool_use("create_order", {**ORDER, "confirmed": False}),
+        fake_text("2 juft qora krossovka (40), jami 900 000 so'm. Tasdiqlaysizmi?"),
+        fake_tool_use("create_order", {**ORDER, "confirmed": True}),
+        lambda request: fake_text(f"Rahmat! Buyurtma raqami #{order_number(request)}."),
+    ]
+
+
+def place_order(bot: Assistant, shop: int) -> int:
+    run(bot.handle(customer(shop, f"Aziza Demo, {PHONE_TYPED}, Chilonzor tumani, 9-kvartal", "m1")))
+    reply = run(bot.handle(customer(shop, "Ha, tasdiqlayman", "m2")))
+    number = re.search(r"#(\d+)", reply.text)
+    assert number is not None
+    return int(number.group(1))
+
+
+def test_changing_the_address_after_ordering_hands_off_instead_of_a_second_order(
+    repo: Repository, shop: int
+) -> None:
+    moved = {**ORDER, "delivery_address": "Yunusobod tumani, 4-kvartal, 12-uy"}
+    note = "Buyurtma bor; mijoz yetkazish manzilini o'zgartirmoqchi."
+
+    def hand_off(request: LLMRequest) -> LLMResponse:
+        # The model tried to order again with the new address: nothing is created, and the
+        # result points it to the existing order and the hand-off.
+        result = last_tool_result(request)
+        assert result["is_error"] is True
+        content = result["content"]
+        assert content.startswith("Order not created")
+        assert f"This chat already has order #{order_id}" in content
+        assert "do not create another order: call handoff_to_human" in content
+        assert "Yunusobod" in content  # the summary shows what would change
+        return fake_tool_use("handoff_to_human", {"reason": "customer_asked", "note": note})
+
+    bot, fake = assistant(
+        repo,
+        [
+            *place_order_script(),
+            fake_tool_use("create_order", {**moved, "confirmed": True}),
+            hand_off,
+            fake_text("Menejerimiz manzilni o'zgartirib, sizga yozadi."),
+        ],
+    )
+    order_id = place_order(bot, shop)
+    reply = run(
+        bot.handle(
+            customer(
+                shop, "Manzilni o'zgartirsa bo'ladimi? Yunusobod tumani, 4-kvartal, 12-uy", "m3"
+            )
+        )
+    )
+
+    assert fake.remaining == 0
+    assert (reply.outcome, reply.handed_off) == ("answered", True)
+    (stored,) = repo.list_orders(shop)
+    assert stored.id == order_id
+    assert stored.note == "Delivery address: Chilonzor tumani, 9-kvartal"
+    assert repo.get_conversation(shop, reply.conversation_id).status.value == "handoff"
+    (handoff,) = [e for e in repo.list_audit(shop) if e.action == "handoff"]
+    assert handoff.details == {"reason": "customer_asked", "note": note, "by": "tool"}
+
+
+def test_a_second_yes_gives_the_same_order_number(repo: Repository, shop: int) -> None:
+    def same_number(request: LLMRequest) -> LLMResponse:
+        result = last_tool_result(request)
+        assert "is_error" not in result  # not an error: the order exists
+        assert result["content"].startswith(f"Order #{order_id} already exists")
+        return fake_text(f"Buyurtmangiz allaqachon qabul qilingan: #{order_id}.")
+
+    bot, fake = assistant(
+        repo,
+        [
+            *place_order_script(),
+            fake_tool_use("create_order", {**ORDER, "confirmed": True}),
+            same_number,
+        ],
+    )
+    order_id = place_order(bot, shop)
+    reply = run(bot.handle(customer(shop, "Ha ha, tasdiqladim!", "m3")))
+    assert fake.remaining == 0
+    assert reply.text == f"Buyurtmangiz allaqachon qabul qilingan: #{order_id}."
+    assert [order.id for order in repo.list_orders(shop)] == [order_id]
+
+
+def test_summary_and_confirmation_in_one_turn_create_nothing(repo: Repository, shop: int) -> None:
+    def not_answered(request: LLMRequest) -> LLMResponse:
+        result = last_tool_result(request)
+        assert result["is_error"] is True
+        assert result["content"].startswith("Order not created: the customer has not answered")
+        return fake_text("2 juft qora krossovka (40), jami 900 000 so'm. Tasdiqlaysizmi?")
+
+    bot, fake = assistant(
+        repo,
+        [
+            fake_tool_use("create_order", {**ORDER, "confirmed": False}),
+            fake_tool_use("create_order", {**ORDER, "confirmed": True}),  # no answer yet
+            not_answered,
+        ],
+    )
+    reply = run(
+        bot.handle(customer(shop, f"Aziza Demo, {PHONE_TYPED}, Chilonzor tumani, 9-kvartal", "m1"))
+    )
+    assert fake.remaining == 0
+    assert reply.text.endswith("Tasdiqlaysizmi?")
+    assert repo.list_orders(shop) == []
+
+
+def test_enabling_orders_also_offers_the_catalog_search(repo: Repository) -> None:
+    tenant_id = repo.create_tenant("orders-only", "Orders Only", {"tools": ["create_order"]})
+    repo.replace_catalog(tenant_id, load_demo_catalog())
+    bot, fake = assistant(
+        repo,
+        [
+            fake_tool_use("search_catalog", {"query": "kepka"}),
+            lambda request: fake_text(
+                "Bor." if "CAP-" in last_tool_result(request)["content"] else "Yo'q."
+            ),
+        ],
+    )
+    reply = run(bot.handle(customer(tenant_id, "Kepka bormi?", "m1")))
+    assert reply.text == "Bor."
+    assert [tool["name"] for tool in fake.requests[0].tools] == [
+        "create_order",
+        "handoff_to_human",
+        "search_catalog",
+    ]
+    rules = fake.requests[0].system[0]["text"]
+    assert "Products: before you answer anything about products" in rules
+    assert "Orders: to take an order" in rules

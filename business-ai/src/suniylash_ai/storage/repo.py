@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -33,8 +33,10 @@ from suniylash_ai.storage.models import (
     MAX_CUSTOMER_PHONE_LENGTH,
     MAX_ORDER_NOTE_LENGTH,
     AuditRow,
+    CatalogRow,
     ConversationRow,
     MessageRow,
+    OrderPreviewRow,
     OrderRow,
     ProductRow,
     TenantRow,
@@ -47,6 +49,13 @@ MAX_TOTAL_AMOUNT = 10**15
 _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 # At most this many SKUs per get_products call (one SQL IN list).
 MAX_SKU_LOOKUP = 500
+# Order preview lookups read at most this many recent rows of one conversation.
+_PREVIEW_ROWS = 50
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class _AlreadyConfirmed(Exception):
+    """Another confirmation of the same order preview got there first."""
 
 
 class NotFound(LookupError):
@@ -101,6 +110,19 @@ class ImportReport:
     updated: int
     deactivated: int
     unchanged: int = 0
+
+
+@dataclass(frozen=True)
+class OrderPreview:
+    """An order summary shown to the customer to confirm (see ``order_previews``)."""
+
+    id: int
+    fingerprint: str
+    total: int
+    created_at: datetime
+    after_message_id: int | None  # the customer's latest message when it was made
+    order_id: int | None  # set once the customer confirmed and the order was created
+    confirmed_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -188,18 +210,39 @@ def _product_values(product: Product) -> dict[str, Any]:
     }
 
 
-def _to_product(row: ProductRow) -> Product:
+# The products columns that make a Product, in product_from_row's order.
+_PRODUCT_COLUMNS = (
+    ProductRow.sku,
+    ProductRow.name,
+    ProductRow.aliases,
+    ProductRow.category,
+    ProductRow.price_tiyin,
+    ProductRow.currency,
+    ProductRow.stock,
+    ProductRow.unit,
+    ProductRow.active,
+)
+
+
+def product_from_row(row: Sequence[Any]) -> Product:
+    """The :class:`Product` for one row of :meth:`Repository.product_rows`. It checks
+    every field again, which is CPU work: async code does it off the event loop."""
+    sku, name, aliases, category, price_tiyin, currency, stock, unit, active = row
     return Product(
-        sku=row.sku,
-        name=row.name,
-        aliases=tuple(row.aliases or ()),
-        category=row.category,
-        price_tiyin=row.price_tiyin,
-        currency=row.currency,
-        stock=row.stock,
-        unit=row.unit,
-        active=row.active,
+        sku=sku,
+        name=name,
+        aliases=tuple(aliases or ()),
+        category=category,
+        price_tiyin=price_tiyin,
+        currency=currency,
+        stock=stock,
+        unit=unit,
+        active=active,
     )
+
+
+def _to_product(row: ProductRow) -> Product:
+    return product_from_row([getattr(row, column.key) for column in _PRODUCT_COLUMNS])
 
 
 def _catalog_items(products: Iterable[Product]) -> list[Product]:
@@ -214,6 +257,32 @@ def _catalog_items(products: Iterable[Product]) -> list[Product]:
             raise ValueError(f"SKU {product.sku!r} appears more than once")
         seen.add(product.key)
     return items
+
+
+def _to_preview(row: OrderPreviewRow) -> OrderPreview:
+    return OrderPreview(
+        id=row.id,
+        fingerprint=row.fingerprint,
+        total=row.total,
+        created_at=as_utc(row.created_at),
+        after_message_id=row.preview_after_message_id,
+        order_id=row.order_id,
+        confirmed_at=None if row.confirmed_at is None else as_utc(row.confirmed_at),
+    )
+
+
+def _aware_utc(name: str, value: object) -> datetime:
+    if not isinstance(value, datetime):
+        raise TypeError(f"{name} must be a datetime")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _fingerprint(value: object) -> str:
+    if not isinstance(value, str) or not _FINGERPRINT_RE.fullmatch(value):
+        raise ValueError("fingerprint must be 64 lower-case hex characters (sha256)")
+    return value
 
 
 def _validate_items(items: Sequence[Mapping[str, Any]]) -> list[OrderItem]:
@@ -244,12 +313,49 @@ def _validate_items(items: Sequence[Mapping[str, Any]]) -> list[OrderItem]:
     return parsed
 
 
+def _new_order_row(
+    tenant_id: int,
+    conversation_id: int | None,
+    items: Sequence[Mapping[str, Any]],
+    total_amount: int,
+    currency: str,
+    customer_name: str | None,
+    customer_phone: str | None,
+    note: str | None,
+) -> OrderRow:
+    """A checked, not yet added order row (see :meth:`Repository.create_order`)."""
+    parsed = _validate_items(items)
+    if not _is_int(total_amount) or not 0 <= total_amount <= MAX_TOTAL_AMOUNT:
+        raise ValueError(f"total_amount must be an integer from 0 to {MAX_TOTAL_AMOUNT}")
+    expected = sum(item.qty * item.unit_price for item in parsed)
+    if total_amount != expected:
+        raise ValueError(f"total_amount {total_amount} does not match items total {expected}")
+    if not isinstance(currency, str) or not _CURRENCY_RE.fullmatch(currency):
+        raise ValueError("currency must be a 3-letter upper-case code such as UZS")
+    return OrderRow(
+        tenant_id=tenant_id,
+        conversation_id=conversation_id,
+        status="new",
+        items=[
+            {"sku": i.sku, "name": i.name, "qty": i.qty, "unit_price": i.unit_price} for i in parsed
+        ],
+        total_amount=total_amount,
+        currency=currency,
+        customer_name=_optional_text("customer_name", customer_name, MAX_CUSTOMER_NAME_LENGTH),
+        customer_phone=_optional_text("customer_phone", customer_phone, MAX_CUSTOMER_PHONE_LENGTH),
+        note=_optional_text("note", note, MAX_ORDER_NOTE_LENGTH),
+    )
+
+
 class Repository:
     """Storage operations. Each call runs in its own short transaction(s); only
     ``add_message`` uses two (see its docstring)."""
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
+        # Identifies this repository's database in process-wide caches (see
+        # TenantScope.search_products), so equal tenant ids of two databases never mix.
+        self.cache_token = object()
 
     # --- tenants -------------------------------------------------------------------
 
@@ -508,40 +614,20 @@ class Repository:
         require_id("tenant_id", tenant_id)
         if conversation_id is not None:
             require_id("conversation_id", conversation_id)
-        parsed = _validate_items(items)
-        if not _is_int(total_amount) or not 0 <= total_amount <= MAX_TOTAL_AMOUNT:
-            raise ValueError(f"total_amount must be an integer from 0 to {MAX_TOTAL_AMOUNT}")
-        expected = sum(item.qty * item.unit_price for item in parsed)
-        if total_amount != expected:
-            raise ValueError(f"total_amount {total_amount} does not match items total {expected}")
-        if not isinstance(currency, str) or not _CURRENCY_RE.fullmatch(currency):
-            raise ValueError("currency must be a 3-letter upper-case code such as UZS")
-        customer_name = _optional_text("customer_name", customer_name, MAX_CUSTOMER_NAME_LENGTH)
-        customer_phone = _optional_text("customer_phone", customer_phone, MAX_CUSTOMER_PHONE_LENGTH)
-        note = _optional_text("note", note, MAX_ORDER_NOTE_LENGTH)
+        row = _new_order_row(
+            tenant_id,
+            conversation_id,
+            items,
+            total_amount,
+            currency,
+            customer_name,
+            customer_phone,
+            note,
+        )
         with self._session_factory() as session, session.begin():
             self._require_tenant(session, tenant_id)
             if conversation_id is not None:
                 self._load_conversation(session, tenant_id, conversation_id)
-            row = OrderRow(
-                tenant_id=tenant_id,
-                conversation_id=conversation_id,
-                status="new",
-                items=[
-                    {
-                        "sku": i.sku,
-                        "name": i.name,
-                        "qty": i.qty,
-                        "unit_price": i.unit_price,
-                    }
-                    for i in parsed
-                ],
-                total_amount=total_amount,
-                currency=currency,
-                customer_name=customer_name,
-                customer_phone=customer_phone,
-                note=note,
-            )
             session.add(row)
             session.flush()
             return row.id
@@ -585,9 +671,10 @@ class Repository:
         Products are matched to stored rows by SKU, ignoring letter case: new SKUs are
         added, changed rows updated (a returning SKU is made active again), and active
         SKUs missing from ``products`` are deactivated. Rows are never deleted, because
-        past orders name their SKUs. Everything happens in one transaction; with
-        ``dry_run`` the report is worked out and nothing is saved. Raises ``ValueError``
-        if a SKU appears twice in ``products``.
+        past orders name their SKUs. If anything changed, the tenant's catalog version
+        goes up by one (see :meth:`catalog_version`). Everything happens in one
+        transaction; with ``dry_run`` the report is worked out and nothing is saved.
+        Raises ``ValueError`` if a SKU appears twice in ``products``.
         """
         require_id("tenant_id", tenant_id)
         items = _catalog_items(products)
@@ -622,22 +709,43 @@ class Repository:
                     row.active = False
                     row.updated_at = now
                     deactivated += 1
+            if added or updated or deactivated:
+                catalog = session.get(CatalogRow, tenant_id)
+                if catalog is None:
+                    session.add(CatalogRow(tenant_id=tenant_id, version=1, updated_at=now))
+                else:
+                    catalog.version += 1
+                    catalog.updated_at = now
             if dry_run:
                 session.rollback()
             else:
                 session.commit()
         return ImportReport(added, updated, deactivated, unchanged)
 
+    def catalog_version(self, tenant_id: int) -> int:
+        """How many times an import has changed this tenant's catalog (0: never)."""
+        require_id("tenant_id", tenant_id)
+        with self._session_factory() as session:
+            version = session.scalar(
+                select(CatalogRow.version).where(CatalogRow.tenant_id == tenant_id)
+            )
+            return int(version or 0)
+
     def list_products(self, tenant_id: int, active_only: bool = True) -> list[Product]:
         """This tenant's products in the order they were first imported; only the
         active ones unless ``active_only`` is False."""
+        return [product_from_row(row) for row in self.product_rows(tenant_id, active_only)]
+
+    def product_rows(self, tenant_id: int, active_only: bool = True) -> list[tuple[Any, ...]]:
+        """:meth:`list_products` as plain column values, one tuple per product (see
+        :func:`product_from_row`). Reading them is the cheap part of loading a catalog,
+        so async code reads them on its event loop and makes the products elsewhere."""
         require_id("tenant_id", tenant_id)
-        query = select(ProductRow).where(ProductRow.tenant_id == tenant_id)
+        query = select(*_PRODUCT_COLUMNS).where(ProductRow.tenant_id == tenant_id)
         if active_only:
             query = query.where(ProductRow.active.is_(True))
         with self._session_factory() as session:
-            rows = session.scalars(query.order_by(ProductRow.id)).all()
-            return [_to_product(row) for row in rows]
+            return [tuple(row) for row in session.execute(query.order_by(ProductRow.id))]
 
     def get_products(self, tenant_id: int, skus: Iterable[str]) -> dict[str, Product]:
         """This tenant's products with the given SKUs, active or not, keyed by each SKU
@@ -663,6 +771,189 @@ class Repository:
             ).all()
             found = {row.sku_key: _to_product(row) for row in rows}
         return {sku: found[key] for sku, key in keys.items() if key in found}
+
+    # --- order previews --------------------------------------------------------------
+
+    def latest_customer_message_id(self, tenant_id: int, conversation_id: int) -> int | None:
+        """The id of the customer's latest message in the conversation, or None."""
+        require_id("tenant_id", tenant_id)
+        require_id("conversation_id", conversation_id)
+        with self._session_factory() as session:
+            return session.scalar(
+                select(func.max(MessageRow.id)).where(
+                    MessageRow.tenant_id == tenant_id,
+                    MessageRow.conversation_id == conversation_id,
+                    MessageRow.role == Role.CUSTOMER.value,
+                )
+            )
+
+    def save_order_preview(
+        self,
+        tenant_id: int,
+        conversation_id: int,
+        fingerprint: str,
+        total: int,
+        *,
+        after_message_id: int | None,
+        created_at: datetime,
+    ) -> OrderPreview:
+        """Remember that the customer was shown the order with this fingerprint."""
+        require_id("tenant_id", tenant_id)
+        require_id("conversation_id", conversation_id)
+        if after_message_id is not None:
+            require_id("after_message_id", after_message_id)
+        if not _is_int(total) or not 0 <= total <= MAX_TOTAL_AMOUNT:
+            raise ValueError(f"total must be an integer from 0 to {MAX_TOTAL_AMOUNT}")
+        row = OrderPreviewRow(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            fingerprint=_fingerprint(fingerprint),
+            total=total,
+            created_at=_aware_utc("created_at", created_at),
+            preview_after_message_id=after_message_id,
+        )
+        with self._session_factory() as session, session.begin():
+            self._load_conversation(session, tenant_id, conversation_id)
+            session.add(row)
+            session.flush()
+            return _to_preview(row)
+
+    def _recent_previews(
+        self, tenant_id: int, conversation_id: int, fingerprint: str | None, *, confirmed: bool
+    ) -> list[OrderPreview]:
+        """The newest previews in the conversation that were (or were not yet)
+        confirmed, at most ``_PREVIEW_ROWS``. Times are compared by the callers, in
+        Python, because SQLite keeps no time zone."""
+        require_id("tenant_id", tenant_id)
+        require_id("conversation_id", conversation_id)
+        query = select(OrderPreviewRow).where(
+            OrderPreviewRow.tenant_id == tenant_id,
+            OrderPreviewRow.conversation_id == conversation_id,
+            OrderPreviewRow.order_id.is_not(None)
+            if confirmed
+            else OrderPreviewRow.order_id.is_(None),
+        )
+        if fingerprint is not None:
+            query = query.where(OrderPreviewRow.fingerprint == _fingerprint(fingerprint))
+        with self._session_factory() as session:
+            rows = session.scalars(
+                query.order_by(OrderPreviewRow.id.desc()).limit(_PREVIEW_ROWS)
+            ).all()
+            return [_to_preview(row) for row in rows]  # newest first
+
+    def find_order_preview(
+        self, tenant_id: int, conversation_id: int, fingerprint: str, *, since: datetime
+    ) -> OrderPreview | None:
+        """The newest not yet confirmed preview of this order made at or after ``since``."""
+        fingerprint = _fingerprint(fingerprint)
+        since = _aware_utc("since", since)
+        previews = self._recent_previews(tenant_id, conversation_id, fingerprint, confirmed=False)
+        for preview in previews:
+            if preview.created_at >= since:
+                return preview
+        return None
+
+    def find_confirmed_order(
+        self, tenant_id: int, conversation_id: int, fingerprint: str, *, since: datetime
+    ) -> int | None:
+        """The id of an order created from this exact order (same fingerprint) in the
+        conversation at or after ``since``, or None."""
+        fingerprint = _fingerprint(fingerprint)
+        since = _aware_utc("since", since)
+        previews = self._recent_previews(tenant_id, conversation_id, fingerprint, confirmed=True)
+        for preview in previews:
+            if preview.confirmed_at is not None and preview.confirmed_at >= since:
+                return preview.order_id
+        return None
+
+    def confirmed_order_ids(
+        self, tenant_id: int, conversation_id: int, *, since: datetime
+    ) -> list[int]:
+        """Ids of the orders confirmed in the conversation at or after ``since``, newest
+        first."""
+        since = _aware_utc("since", since)
+        return [
+            preview.order_id
+            for preview in self._recent_previews(tenant_id, conversation_id, None, confirmed=True)
+            if preview.order_id is not None
+            and preview.confirmed_at is not None
+            and preview.confirmed_at >= since
+        ]
+
+    def confirm_order_preview(
+        self,
+        tenant_id: int,
+        conversation_id: int,
+        preview_id: int,
+        items: Sequence[Mapping[str, Any]],
+        total_amount: int,
+        *,
+        currency: str = "UZS",
+        customer_name: str | None = None,
+        customer_phone: str | None = None,
+        note: str | None = None,
+        confirmed_at: datetime,
+    ) -> tuple[int, bool]:
+        """Create the order for a preview, in one transaction with marking the preview
+        confirmed. Returns ``(order_id, created)``; if the preview was already confirmed,
+        its order id and False, and nothing is created. The total must equal the
+        preview's (the fingerprint covers the rest).
+
+        Two confirmations of one preview at the same time create one order: the preview
+        is claimed with an update that only applies while it is unconfirmed, so the
+        later one finds it taken, rolls its order back and returns the first one's.
+        This holds on SQLite too, which has no row locks."""
+        require_id("tenant_id", tenant_id)
+        require_id("conversation_id", conversation_id)
+        require_id("preview_id", preview_id)
+        confirmed_at = _aware_utc("confirmed_at", confirmed_at)
+        row = _new_order_row(
+            tenant_id,
+            conversation_id,
+            items,
+            total_amount,
+            currency,
+            customer_name,
+            customer_phone,
+            note,
+        )
+        try:
+            with self._session_factory() as session, session.begin():
+                preview = session.scalar(
+                    select(OrderPreviewRow)
+                    .where(
+                        OrderPreviewRow.id == preview_id,
+                        OrderPreviewRow.tenant_id == tenant_id,
+                        OrderPreviewRow.conversation_id == conversation_id,
+                    )
+                    .with_for_update()
+                )
+                if preview is None:
+                    raise NotFound(f"order preview {preview_id} not found in this conversation")
+                if preview.order_id is not None:
+                    return preview.order_id, False
+                if preview.total != total_amount:
+                    raise ValueError("total_amount differs from the confirmed preview")
+                session.add(row)
+                session.flush()
+                claimed = session.execute(
+                    update(OrderPreviewRow)
+                    .where(OrderPreviewRow.id == preview_id, OrderPreviewRow.order_id.is_(None))
+                    .values(order_id=row.id, confirmed_at=confirmed_at)
+                    .execution_options(synchronize_session=False)
+                ).rowcount
+                if claimed == 1:
+                    return row.id, True
+                raise _AlreadyConfirmed  # rolls this order back
+        except _AlreadyConfirmed:
+            pass
+        with self._session_factory() as session:
+            winner = session.scalar(
+                select(OrderPreviewRow.order_id).where(OrderPreviewRow.id == preview_id)
+            )
+        if winner is None:  # cannot happen: the claim failed because it was set
+            raise NotFound(f"order preview {preview_id} lost its order")
+        return winner, False
 
     # --- audit log -------------------------------------------------------------------
 

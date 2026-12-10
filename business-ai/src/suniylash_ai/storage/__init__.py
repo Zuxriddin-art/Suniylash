@@ -7,9 +7,11 @@ from suniylash_ai.storage.repo import (
     NotFound,
     Order,
     OrderItem,
+    OrderPreview,
     Repository,
     StoredMessage,
     Tenant,
+    product_from_row,
 )
 
 __all__ = [
@@ -18,6 +20,7 @@ __all__ = [
     "NotFound",
     "Order",
     "OrderItem",
+    "OrderPreview",
     "Repository",
     "StoredMessage",
     "Tenant",
@@ -25,4 +28,5 @@ __all__ = [
     "init_db",
     "make_engine",
     "make_session_factory",
+    "product_from_row",
 ]

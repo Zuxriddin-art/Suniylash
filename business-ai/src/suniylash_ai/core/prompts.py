@@ -120,7 +120,8 @@ nothing and returns the order summary with the total from the catalog. Show the 
 that short summary with the total and ask them to confirm it. Call {order_tool} with \
 confirmed set to true only after the customer clearly says yes, then give them the order \
 number. Never work out prices or totals yourself, and never say an order is placed before \
-{order_tool} has returned its number."""
+{order_tool} has returned its number. If the customer wants to change or cancel an order \
+that already has a number, do not create another order; call the {handoff_tool} tool."""
 
 _RULES_BY_VERSION: Mapping[str, str] = MappingProxyType(
     {"v1": _RULES_V1, "v2": _RULES_V2, "v3": _RULES_V3}
@@ -297,7 +298,11 @@ def _tool_rules_v3(offered: frozenset[str]) -> str:
         sections.append(_SEARCH_RULES_V3.format(search_tool=SEARCH_CATALOG))
     if CREATE_ORDER in offered:
         source = SEARCH_CATALOG if SEARCH_CATALOG in offered else "the knowledge section"
-        sections.append(_ORDER_RULES_V3.format(order_tool=CREATE_ORDER, sku_source=source))
+        sections.append(
+            _ORDER_RULES_V3.format(
+                order_tool=CREATE_ORDER, sku_source=source, handoff_tool=HANDOFF_TOOL_NAME
+            )
+        )
     return "\n" + "\n\n".join(sections) + "\n" if sections else ""
 
 

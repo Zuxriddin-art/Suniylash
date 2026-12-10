@@ -347,6 +347,10 @@ def test_v3_order_rules() -> None:
     assert "confirmed set to true only after the customer clearly says yes" in orders
     assert "give them the order number" in orders
     assert "Never work out prices or totals yourself" in orders
+    assert orders.endswith(
+        "If the customer wants to change or cancel an order that already has a number, "
+        "do not create another order; call the handoff_to_human tool."
+    )
     assert "Products:" not in rules_text(["create_order"])
     assert "Use SKUs exactly as the knowledge section gives them." in rules_text(["create_order"])
 
