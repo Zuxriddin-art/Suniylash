@@ -7,6 +7,7 @@ in error messages.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -22,6 +23,12 @@ LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
 
+# Telegram channel settings.
+DEFAULT_TELEGRAM_MODE = "polling"
+TELEGRAM_MODES = frozenset({"polling", "webhook"})
+# Telegram's rule for setWebhook's secret_token: 1-256 characters of A-Z, a-z, 0-9, _ and -.
+WEBHOOK_SECRET_RE = re.compile(r"[A-Za-z0-9_-]{1,256}")
+
 # Field name -> environment variable name.
 ENV_VARS: dict[str, str] = {
     "anthropic_api_key": "ANTHROPIC_API_KEY",
@@ -31,8 +38,11 @@ ENV_VARS: dict[str, str] = {
     "router_model": "SUNIYLASH_ROUTER_MODEL",
     "demo_mode": "DEMO_MODE",
     "log_level": "LOG_LEVEL",
+    "telegram_webhook_secret": "TELEGRAM_WEBHOOK_SECRET",
+    "telegram_mode": "TELEGRAM_MODE",
+    "public_base_url": "PUBLIC_BASE_URL",
 }
-SECRET_FIELDS = frozenset({"anthropic_api_key", "telegram_bot_token"})
+SECRET_FIELDS = frozenset({"anthropic_api_key", "telegram_bot_token", "telegram_webhook_secret"})
 
 
 class ConfigError(ValueError):
@@ -50,6 +60,9 @@ class Settings:
     router_model: str = DEFAULT_ROUTER_MODEL
     demo_mode: bool = False
     log_level: str = DEFAULT_LOG_LEVEL
+    telegram_webhook_secret: str | None = None
+    telegram_mode: str = DEFAULT_TELEGRAM_MODE
+    public_base_url: str | None = None
 
     def __repr__(self) -> str:
         parts = []
@@ -185,4 +198,54 @@ def load_settings(
         router_model=_get(env, "router_model") or DEFAULT_ROUTER_MODEL,
         demo_mode=_parse_bool(env, "demo_mode", default=False),
         log_level=_parse_log_level(env),
+        telegram_webhook_secret=_parse_webhook_secret(env),
+        telegram_mode=_parse_telegram_mode(env),
+        public_base_url=_parse_public_base_url(env),
     )
+
+
+def _parse_webhook_secret(env: Mapping[str, str]) -> str | None:
+    value = _get(env, "telegram_webhook_secret")
+    if value is not None and not WEBHOOK_SECRET_RE.fullmatch(value):
+        # Never echo the value: it is a secret.
+        raise ConfigError(
+            "TELEGRAM_WEBHOOK_SECRET must be 1-256 characters of A-Z, a-z, 0-9, _ and -"
+        )
+    return value
+
+
+def _parse_telegram_mode(env: Mapping[str, str]) -> str:
+    value = _get(env, "telegram_mode")
+    if value is None:
+        return DEFAULT_TELEGRAM_MODE
+    mode = value.lower()
+    if mode not in TELEGRAM_MODES:
+        raise ConfigError(f"TELEGRAM_MODE must be one of {', '.join(sorted(TELEGRAM_MODES))}")
+    return mode
+
+
+def _is_public_https_url(value: str) -> bool:
+    """True for ``https://host[:port][/path]`` with no credentials, query or fragment."""
+    try:
+        parts = urlsplit(value)
+        port = parts.port  # raises ValueError for a bad port such as ":99999"
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and not parts.query
+        and not parts.fragment
+        and (port is None or port > 0)
+    )
+
+
+def _parse_public_base_url(env: Mapping[str, str]) -> str | None:
+    value = _get(env, "public_base_url")
+    if value is not None and not _is_public_https_url(value):
+        raise ConfigError(
+            "PUBLIC_BASE_URL must be an https:// URL with a host and no query, such as "
+            "https://bot.example.com"
+        )
+    return value
