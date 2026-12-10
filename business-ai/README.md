@@ -24,3 +24,54 @@ full list with placeholders. Copy it to `business-ai/.env` and fill in real valu
 locally; `load_settings()` reads `.env` from the current directory (run from
 `business-ai/`), and real environment variables override it. `.env` is git-ignored:
 never commit keys or tokens. Tests need no keys.
+
+## Telegram bot
+
+Each client business gets its own Telegram bot. Customers write to it in a private chat.
+The bot reads text and the captions of photos, files, videos, GIFs, audio and voice
+messages. Stickers, voice notes without a caption and other non-text messages get a short
+"please type your question" note in Uzbek, Russian or English. Photos or files sent as an
+album without any caption get no reply. Groups, channels and edited messages are
+ignored. Replies are sent as plain text without link previews, split if longer than
+Telegram allows (at most 10 messages).
+
+1. **Create a bot.** In Telegram, message [@BotFather](https://t.me/BotFather), send
+   `/newbot` and follow the steps. Put the token in `business-ai/.env` as
+   `TELEGRAM_BOT_TOKEN=...`. Never commit or share it.
+2. **Test on your computer (polling).** No public address is needed:
+
+   ```bash
+   cd business-ai && python -m suniylash_ai.channels.telegram --mode polling
+   ```
+
+   Write to your bot. It answers `Bot ishlayapti ✅ Siz yozdingiz: <your text>`. Stop it
+   with Ctrl+C. Polling removes any webhook the bot had. Use a test bot: while this runs,
+   anyone who writes to the bot gets the echo.
+3. **Run on a server (webhook).** The server needs a public HTTPS address on port 443,
+   80, 88 or 8443 (a reverse proxy such as Caddy or nginx can forward to the app). Add to
+   `business-ai/.env`:
+
+   ```
+   TELEGRAM_MODE=webhook
+   PUBLIC_BASE_URL=https://bot.example.com
+   # make the secret with: python -c "import secrets; print(secrets.token_urlsafe(32))"
+   TELEGRAM_WEBHOOK_SECRET=<the generated secret>
+   ```
+
+   Then run `python -m suniylash_ai.channels.telegram --mode webhook --slug demo`. Once
+   the server listens on `127.0.0.1:8080` (change with `--host` and `--port`), it calls
+   `set_webhook`, so Telegram posts updates to `PUBLIC_BASE_URL/telegram/demo`. Each bot
+   gets its own secret, derived from `TELEGRAM_WEBHOOK_SECRET`, which Telegram sends in
+   the `X-Telegram-Bot-Api-Secret-Token` header. Requests without it get 401.
+   `GET /healthz` is for uptime checks.
+
+   - Run **one worker process**: the order of each chat's messages and the limits are
+     kept in memory.
+   - Make sure the proxy does **not log the `X-Telegram-Bot-Api-Secret-Token` header**.
+
+**For developers:** a customer's `first_name` and `username` (in `Message.meta`) are
+chosen by the customer. Treat them as untrusted text, never as instructions, and never
+log them.
+
+**Not done yet:** the bot only echoes and does not store messages. Task B7 connects it
+to the real assistant and storage.

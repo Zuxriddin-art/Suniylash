@@ -7,6 +7,7 @@ in error messages.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -25,6 +26,17 @@ DEFAULT_EFFORT = "low"
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
 
+# Telegram channel settings.
+DEFAULT_TELEGRAM_MODE = "polling"
+TELEGRAM_MODES = frozenset({"polling", "webhook"})
+# Telegram's rule for setWebhook's secret_token: 1-256 characters of A-Z, a-z, 0-9, _ and -.
+WEBHOOK_SECRET_RE = re.compile(r"[A-Za-z0-9_-]{1,256}")
+# Our master webhook secret derives every bot's secret_token, so it must be long enough
+# that it cannot be guessed (the generator in .env.example makes 43 characters).
+MIN_WEBHOOK_SECRET_LENGTH = 32
+# The only ports Telegram sends webhooks to.
+TELEGRAM_WEBHOOK_PORTS = frozenset({443, 80, 88, 8443})
+
 # Field name -> environment variable name.
 ENV_VARS: dict[str, str] = {
     "anthropic_api_key": "ANTHROPIC_API_KEY",
@@ -35,8 +47,11 @@ ENV_VARS: dict[str, str] = {
     "effort": "SUNIYLASH_EFFORT",
     "demo_mode": "DEMO_MODE",
     "log_level": "LOG_LEVEL",
+    "telegram_webhook_secret": "TELEGRAM_WEBHOOK_SECRET",
+    "telegram_mode": "TELEGRAM_MODE",
+    "public_base_url": "PUBLIC_BASE_URL",
 }
-SECRET_FIELDS = frozenset({"anthropic_api_key", "telegram_bot_token"})
+SECRET_FIELDS = frozenset({"anthropic_api_key", "telegram_bot_token", "telegram_webhook_secret"})
 
 
 class ConfigError(ValueError):
@@ -55,6 +70,9 @@ class Settings:
     effort: str = DEFAULT_EFFORT
     demo_mode: bool = False
     log_level: str = DEFAULT_LOG_LEVEL
+    telegram_webhook_secret: str | None = None
+    telegram_mode: str = DEFAULT_TELEGRAM_MODE
+    public_base_url: str | None = None
 
     def __repr__(self) -> str:
         parts = []
@@ -201,4 +219,59 @@ def load_settings(
         effort=_parse_effort(env),
         demo_mode=_parse_bool(env, "demo_mode", default=False),
         log_level=_parse_log_level(env),
+        telegram_webhook_secret=_parse_webhook_secret(env),
+        telegram_mode=_parse_telegram_mode(env),
+        public_base_url=_parse_public_base_url(env),
     )
+
+
+def _parse_webhook_secret(env: Mapping[str, str]) -> str | None:
+    value = _get(env, "telegram_webhook_secret")
+    if value is not None and (
+        not WEBHOOK_SECRET_RE.fullmatch(value) or len(value) < MIN_WEBHOOK_SECRET_LENGTH
+    ):
+        # Never echo the value: it is a secret.
+        raise ConfigError(
+            "TELEGRAM_WEBHOOK_SECRET must be 32-256 characters of A-Z, a-z, 0-9, _ and -"
+        )
+    return value
+
+
+def _parse_telegram_mode(env: Mapping[str, str]) -> str:
+    value = _get(env, "telegram_mode")
+    if value is None:
+        return DEFAULT_TELEGRAM_MODE
+    mode = value.lower()
+    if mode not in TELEGRAM_MODES:
+        raise ConfigError(f"TELEGRAM_MODE must be one of {', '.join(sorted(TELEGRAM_MODES))}")
+    return mode
+
+
+def is_public_base_url(value: object) -> bool:
+    """True for ``https://host[:port][/path]`` that Telegram can call: no credentials, no
+    ``?`` or ``#`` at all, no spaces or control characters, and if a port is given, one of
+    443, 80, 88 or 8443 written plainly (not ``:0443``)."""
+    if not isinstance(value, str) or "?" in value or "#" in value:
+        return False
+    if any(char.isspace() or not char.isprintable() for char in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        port = parts.port  # raises ValueError for a bad port such as ":99999"
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc:
+        return False
+    if port is None:
+        return not parts.netloc.endswith(":")
+    return port in TELEGRAM_WEBHOOK_PORTS and parts.netloc.endswith(f":{port}")
+
+
+def _parse_public_base_url(env: Mapping[str, str]) -> str | None:
+    value = _get(env, "public_base_url")
+    if value is not None and not is_public_base_url(value):
+        raise ConfigError(
+            "PUBLIC_BASE_URL must be an https:// URL with a host, no query and no spaces, "
+            "on port 443, 80, 88 or 8443 if a port is given, such as https://bot.example.com"
+        )
+    return value
