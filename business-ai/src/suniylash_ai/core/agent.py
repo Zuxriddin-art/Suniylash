@@ -71,6 +71,7 @@ from suniylash_ai.core.prompts import (
     build_turn_context,
     fallback_text,
 )
+from suniylash_ai.core.shop_tools import CREATE_ORDER, SEARCH_CATALOG
 from suniylash_ai.core.tools import (
     HANDOFF_TOOL,
     HANDOFF_TOOL_NAME,
@@ -161,10 +162,12 @@ def render_history(messages: Sequence[Message]) -> list[dict[str, Any]]:
 
 
 def _enabled_tools(tenant_id: int, settings: dict[str, Any]) -> frozenset[str]:
-    """The tenant's enabled tools plus the built-in hand-off tool."""
+    """The tenant's enabled tools plus the built-in hand-off tool. Enabling create_order
+    also enables search_catalog: an order needs SKUs from the catalog."""
     value = settings.get("tools", [])
     if isinstance(value, list | tuple) and all(isinstance(name, str) for name in value):
-        return frozenset(value) | {HANDOFF_TOOL_NAME}
+        enabled = frozenset(value) | {HANDOFF_TOOL_NAME}
+        return enabled | {SEARCH_CATALOG} if CREATE_ORDER in enabled else enabled
     logger.warning("tenant %s: settings 'tools' is not a list of names; ignored", tenant_id)
     return frozenset({HANDOFF_TOOL_NAME})
 
@@ -357,8 +360,10 @@ class Assistant:
     async def _run_model(self, state: _TurnState) -> None:
         """The tool loop: at most ``max_tool_rounds`` model calls."""
         assert state.profile is not None and state.now is not None
-        system = build_system_blocks(state.profile)
         tools = self._registry.definitions(state.enabled)
+        # The rules mention only tools the model is actually offered (enabled for the
+        # tenant and known to this build), so the prompt never names a missing tool.
+        system = build_system_blocks(state.profile, [tool["name"] for tool in tools])
         messages = render_history(self._window(state))
         ctx = ToolContext(state.tenant_id, state.conversation_id, state.scope, state.now)
         while state.rounds < self._max_tool_rounds:

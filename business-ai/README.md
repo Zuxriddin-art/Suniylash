@@ -25,6 +25,58 @@ locally; `load_settings()` reads `.env` from the current directory (run from
 `business-ai/`), and real environment variables override it. `.env` is git-ignored:
 never commit keys or tokens. Tests need no keys.
 
+## Product catalog and shop tools
+
+Each client business has its own product catalog. The assistant answers "how much is X /
+do you have X?" and takes orders only from it, through two tools:
+
+- `search_catalog` finds products from the customer's words in Uzbek (Latin or
+  Cyrillic), Russian (also typed in Latin letters) or English, with typos, sizes and
+  filler words ("qora krossovka 42 bormi?"). It takes a few keywords (at most 100
+  characters or 10 words). When nothing fits, it says so, so the assistant never offers
+  a product the shop does not sell.
+- `create_order` takes SKUs and quantities; names, prices and the total always come from
+  the catalog. It works in two steps: first it returns the summary and total for the
+  customer to see; the order is created only when that exact order (same items, prices
+  and details) is confirmed after the customer has answered. Confirming the same order
+  again within 3 hours gives the same order number, not a second order; a change, a
+  cancellation or a second identical order in that time goes to a person. Later the
+  same order is simply a new order (bread or lunch every day). It checks stock, but does
+  not reduce it yet (stock will come from 1C or Google Sheets).
+- Phone numbers are masked in the audit log, in every tool's input. In an order item's
+  SKU only phone-shaped numbers are masked, so barcodes and 1C codes stay readable.
+
+Turn them on for a business in its tenant settings: `"tools": ["search_catalog",
+"create_order"]`.
+
+**Catalog file.** A CSV file in UTF-8 (in Excel: "CSV UTF-8"), with a header row:
+
+| column | required | value |
+|---|---|---|
+| `sku` | yes | product code, unique in the file (letter case ignored) |
+| `name` | yes | the name customers see, e.g. `Oq futbolka (M)` |
+| `price_som` | yes | whole so'm, digits only: `89000` or `89 000` |
+| `aliases` | no | other names separated by `;`, e.g. `белая футболка; white t-shirt` |
+| `category` | no | e.g. `Kiyim` |
+| `stock` | no | how many are left; empty when unknown |
+| `unit` | no | `dona`, `juft`, `kg`, ... |
+
+Aliases in other languages make search better. A made-up sample is
+[`src/suniylash_ai/demo/catalog.csv`](src/suniylash_ai/demo/catalog.csv).
+
+**Import** (uses `DATABASE_URL`; the tenant must exist):
+
+```bash
+cd business-ai && python -m suniylash_ai.catalog import --tenant demo catalog.csv --dry-run
+python -m suniylash_ai.catalog import --tenant demo catalog.csv
+```
+
+The whole file is checked first: any problem is listed with its line and column, and
+nothing is saved. Then new SKUs are added, changed ones updated, and SKUs missing from the
+file are deactivated (never deleted, because past orders refer to them). `--dry-run` shows
+the counts without saving. A catalog with more than 500,000 different words and word forms
+in its names, aliases and categories is refused: search could not keep it ready.
+
 ## Telegram bot
 
 Each client business gets its own Telegram bot. Customers write to it in a private chat.

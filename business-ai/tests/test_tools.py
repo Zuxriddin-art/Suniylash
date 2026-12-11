@@ -6,6 +6,7 @@ import asyncio
 import copy
 import inspect
 import json
+import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,11 +15,13 @@ import pytest
 from suniylash_ai.core.message import ConversationStatus
 from suniylash_ai.core.tools import (
     AUDIT_MAX_STRING,
+    HANDOFF_TOOL,
     TenantScope,
     Tool,
     ToolContext,
     ToolRegistry,
     ToolResult,
+    mask_phone_numbers,
 )
 from suniylash_ai.storage import Repository
 
@@ -509,10 +512,19 @@ def test_tenant_scope_cannot_reach_another_tenant(repo: Repository) -> None:
 def test_tenant_scope_methods_take_no_tenant_id() -> None:
     public = [name for name in dir(TenantScope) if not name.startswith("_")]
     assert sorted(public) == [
+        "confirm_order_preview",
+        "confirmed_order_ids",
         "conversation_id",
         "create_order",
+        "find_confirmed_order",
+        "find_order_preview",
+        "get_products",
+        "latest_customer_message_id",
         "list_orders",
         "log_audit",
+        "save_order_preview",
+        "search_products",
+        "search_products_async",
         "set_conversation_status",
         "tenant_id",
     ]
@@ -626,3 +638,242 @@ def test_audit_caps_unknown_long_keys(ctx: ToolContext) -> None:
     registry = ToolRegistry([make_tool()])
     _, audit = execute(registry, "search_catalog", {"k" * 900: 1}, ctx, ["search_catalog"])
     assert all(len(key) <= 500 for key in audit["input"])
+
+
+# --- audit redaction hook -------------------------------------------------------------------
+
+
+def mask_secret(tool_input: dict[str, Any]) -> dict[str, Any]:
+    if "query" in tool_input:
+        tool_input["query"] = "***"
+    return tool_input
+
+
+def redacting_tool(handler: Any = None, redact: Any = mask_secret) -> Tool:
+    return Tool(
+        name="search_catalog",
+        description="Made-up tool search_catalog.",
+        input_schema=SEARCH_SCHEMA,
+        handler=handler or Spy(),
+        redact_audit=redact,
+    )
+
+
+def test_redaction_hook_shapes_the_audit_but_not_the_handler_input(ctx: ToolContext) -> None:
+    spy = Spy()
+    registry = ToolRegistry([redacting_tool(spy)])
+    _, audit = execute(registry, "search_catalog", {"query": "maxfiy"}, ctx, ["search_catalog"])
+    assert audit["input"] == {"query": "***"}
+    assert spy.calls[0][0] == {"query": "maxfiy"}  # the hook got a copy
+    assert "redaction_error" not in audit
+
+
+@pytest.mark.parametrize(
+    ("tool_input", "enabled", "status"),
+    [
+        ({"query": "maxfiy", "extra": 1}, ["search_catalog"], "invalid_input"),
+        ({"query": "maxfiy"}, [], "not_available"),  # registered, not enabled
+        ({"query": "maxfiy"}, ["create_order"], "not_available"),
+    ],
+)
+def test_redaction_hook_runs_on_every_audit_path(
+    ctx: ToolContext, tool_input: dict[str, Any], enabled: list[str], status: str
+) -> None:
+    registry = ToolRegistry([redacting_tool(), make_tool("create_order", schema=EMPTY_SCHEMA)])
+    for name in ("search_catalog", "SEARCH_CATALOG"):
+        _, audit = execute(registry, name, tool_input, ctx, enabled)
+        assert audit["status"] == status
+        assert audit["input"]["query"] == "***"
+        assert "maxfiy" not in json.dumps(audit)
+
+
+def test_unknown_tools_have_no_hook(ctx: ToolContext) -> None:
+    registry = ToolRegistry([redacting_tool()])
+    _, audit = execute(registry, "made_up_tool", {"query": "oddiy"}, ctx, ["search_catalog"])
+    assert audit["input"] == {"query": "oddiy"}
+
+
+@pytest.mark.parametrize(
+    ("redact", "error"),
+    [
+        (lambda tool_input: tool_input["missing"], "KeyError"),
+        (lambda tool_input: ["not", "a", "dict"], "TypeError"),
+    ],
+)
+def test_a_failing_hook_audits_no_input(ctx: ToolContext, redact: Any, error: str) -> None:
+    spy = Spy()
+    registry = ToolRegistry([redacting_tool(spy, redact)])
+    result, audit = execute(
+        registry, "search_catalog", {"query": "maxfiy"}, ctx, ["search_catalog"]
+    )
+    assert audit["input"] is None
+    assert audit["redaction_error"] == error
+    assert "maxfiy" not in json.dumps(audit)
+    assert (result.is_error, audit["status"], len(spy.calls)) == (False, "ok", 1)
+
+
+def test_redact_audit_must_be_callable() -> None:
+    with pytest.raises(TypeError):
+        ToolRegistry().register(redacting_tool(redact="mask"))
+
+
+# --- phone numbers never reach the audit log --------------------------------------------------
+
+LOCAL_DIGITS = "990001234"  # made-up
+
+
+def digits_of(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False)
+    return "".join(str(unicodedata.decimal(c)) for c in text if c.isdecimal())
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Tel +998 99 000 12 34", "Tel ***34"),
+        ("Tel 99.000.12.34", "Tel ***34"),
+        ("Tel 99/000/12/34", "Tel ***34"),
+        ("+998.99.000.12.34", "***34"),
+        ("99_000_12_34", "***34"),
+        ("Tel 99\u2013000\u201312\u201334", "Tel ***34"),  # en dashes
+        ("+998 99\u2014000\u201412\u201434", "***34"),  # em dashes
+        ("tel:\u00a099\u00a0000\u00a012\u00a034", "tel:\u00a0***34"),  # no-break spaces
+        ("\uff19\uff19\uff10\uff10\uff10\uff11\uff12\uff13\uff14", "***34"),  # full-width
+        ("\u0669\u0669\u0660\u0660\u0660\u0661\u0662\u0663\u0664", "***34"),  # Arabic-Indic
+        ("(99) 000-12-34 uyda", "(***34 uyda"),
+        ("99,000,12,34", "***34"),
+        ("Tel: 99,000,12,34.", "Tel: ***34."),
+        ("1,250,000 so'm", "1,250,000 so'm"),
+        ("Narxi 450 000 so'm, 2 ta, 42-razmer", "Narxi 450 000 so'm, 2 ta, 42-razmer"),
+        ("Uy 12, kvartira 34, 1 250 000 so'm", "Uy 12, kvartira 34, 1 250 000 so'm"),
+    ],
+)
+def test_mask_phone_numbers(text: str, expected: str) -> None:
+    assert mask_phone_numbers(text) == expected
+
+
+def test_every_audited_value_of_every_tool_is_masked(ctx: ToolContext) -> None:
+    registry = ToolRegistry([make_tool(), make_tool("create_order", schema=EMPTY_SCHEMA)])
+    phone = "+998 99 000 12 34"
+    cases = [
+        ("search_catalog", {"query": f"kepka {phone}"}, ["search_catalog"], "ok"),
+        ("search_catalog", {"query": "x", "tags": [f"tel {phone}"]}, ["search_catalog"], "ok"),
+        ("search_catalog", {"query": "x", phone: 1}, ["search_catalog"], "invalid_input"),
+        ("search_catalog", {"query": 998990001234}, ["search_catalog"], "invalid_input"),
+        ("made_up_tool", {"note": "99.000.12.34"}, ["search_catalog"], "not_available"),
+        ("create_order", {"phone": phone}, ["search_catalog"], "not_available"),
+        (phone, {"x": 1}, ["search_catalog"], "not_available"),  # a phone as the tool name
+    ]
+    for name, tool_input, enabled, status in cases:
+        result, audit = execute(registry, name, tool_input, ctx, enabled)
+        assert audit["status"] == status, (name, tool_input)
+        assert LOCAL_DIGITS not in digits_of(audit), (name, tool_input)
+        assert LOCAL_DIGITS not in digits_of(result.content), (name, tool_input)
+
+
+def test_masking_happens_before_long_strings_are_cut(ctx: ToolContext) -> None:
+    registry = ToolRegistry([make_tool()])
+    query = "a" * (AUDIT_MAX_STRING - 8) + " 99 000 12 34"  # the cut falls inside the number
+    _, audit = execute(registry, "search_catalog", {"query": query}, ctx, ["search_catalog"])
+    assert audit["input"]["query"].endswith("***34")
+    assert LOCAL_DIGITS[:6] not in digits_of(audit)
+
+
+def test_handoff_note_is_masked_in_both_audit_rows(repo: Repository, ctx: ToolContext) -> None:
+    registry = ToolRegistry([HANDOFF_TOOL])
+    note = "Mijoz qo'ng'iroq so'radi: +998 (99) 000-12-34"
+    _, audit = execute(
+        registry,
+        "handoff_to_human",
+        {"reason": "customer_asked", "note": note},
+        ctx,
+        ["handoff_to_human"],
+    )
+    ctx.scope.log_audit("tool_call", audit)
+    rows = repo.list_audit(ctx.tenant_id)
+    assert sorted(row.action for row in rows) == ["handoff", "tool_call"]
+    (handoff,) = [row for row in rows if row.action == "handoff"]
+    assert handoff.details["note"] == "Mijoz qo'ng'iroq so'radi: ***34"
+    for row in rows:
+        assert LOCAL_DIGITS not in digits_of(row.details)
+
+
+ITEMS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"sku": {"type": "string"}, "quantity": {"type": "integer"}},
+                "required": ["sku", "quantity"],
+                "additionalProperties": False,
+            },
+        },
+        "note": {"type": "string"},
+    },
+    "required": ["items"],
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("sku", "audited"),
+    [
+        ("4780000123456", "4780000123456"),  # EAN-13 barcode
+        ("47800001", "47800001"),  # EAN-8
+        ("00000001234", "00000001234"),  # an 11-digit 1C code
+        ("4780000123456-XL", "4780000123456-XL"),
+        ("+998 99 000 12 34", "***34"),
+        ("990001234", "***34"),
+        ("99 000 12 34", "***34"),
+        ("998990001234", "***34"),
+        ("998-99-000-12-34", "***34"),
+    ],
+)
+def test_product_codes_keep_barcodes_but_not_phone_numbers(
+    ctx: ToolContext, sku: str, audited: str
+) -> None:
+    registry = ToolRegistry([make_tool("create_order", schema=ITEMS_SCHEMA)])
+    items = [{"sku": sku, "quantity": 1}]
+    paths = [
+        ("create_order", {"items": items}, ["create_order"], "ok"),
+        ("create_order", {"items": items, "extra": 1}, ["create_order"], "invalid_input"),
+        ("create_order", {"items": items}, [], "not_available"),
+        ("made_up_tool", {"items": items}, ["create_order"], "not_available"),
+    ]
+    for name, tool_input, enabled, status in paths:
+        _, audit = execute(registry, name, tool_input, ctx, enabled)
+        assert audit["status"] == status, name
+        assert audit["input"]["items"] == [{"sku": audited, "quantity": 1}], (name, status)
+        assert LOCAL_DIGITS not in digits_of(audit)
+
+
+def test_outside_product_codes_every_long_number_is_masked(ctx: ToolContext) -> None:
+    registry = ToolRegistry([make_tool("create_order", schema=ITEMS_SCHEMA)])
+    barcode = "4780000123456"
+    _, audit = execute(
+        registry,
+        "create_order",
+        {"items": [{"sku": barcode, "quantity": 1}], "note": f"shtrix-kod {barcode}"},
+        ctx,
+        ["create_order"],
+    )
+    assert audit["input"] == {
+        "items": [{"sku": barcode, "quantity": 1}],
+        "note": "shtrix-kod ***56",
+    }
+    # Only the input's own items[].sku is a product code field.
+    _, audit = execute(
+        registry, "made_up_tool", {"order": {"items": [{"sku": barcode}]}}, ctx, ["create_order"]
+    )
+    assert audit["input"] == {"order": {"items": [{"sku": "***56"}]}}
+    # A SKU sent as a number follows the same rule as text.
+    _, audit = execute(
+        registry,
+        "made_up_tool",
+        {"items": [{"sku": 4780000123456}, {"sku": 998990001234}]},
+        ctx,
+        ["create_order"],
+    )
+    assert audit["input"] == {"items": [{"sku": 4780000123456}, {"sku": "***34"}]}

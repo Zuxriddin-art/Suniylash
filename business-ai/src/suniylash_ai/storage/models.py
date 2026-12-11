@@ -2,7 +2,12 @@
 
 All datetimes are written as UTC. Rows that belong to a conversation carry both
 ``tenant_id`` and ``conversation_id`` and reference ``conversations(id, tenant_id)``
-together, so the database itself refuses a row that mixes two tenants.
+together, so the database itself refuses a row that mixes two tenants. Product rows are
+never deleted: past orders name their SKUs.
+
+There are no migrations yet: ``init_db`` creates missing tables (so new tables such as
+``catalogs`` and ``order_previews`` appear in existing development databases) but never
+adds columns to existing ones.
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -25,6 +31,12 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from suniylash_ai.catalog.products import (
+    MAX_CATEGORY_LENGTH,
+    MAX_NAME_LENGTH,
+    MAX_SKU_LENGTH,
+    MAX_UNIT_LENGTH,
+)
 from suniylash_ai.core.message import (
     MAX_EXTERNAL_ID_LENGTH,
     MAX_LANGUAGE_LENGTH,
@@ -37,6 +49,8 @@ CURRENCY_LENGTH = 3
 MAX_CUSTOMER_NAME_LENGTH = 255
 MAX_CUSTOMER_PHONE_LENGTH = 64
 MAX_ORDER_NOTE_LENGTH = 2000
+# casefold() can make a SKU longer ("ß" -> "ss"), so its compare key gets more room.
+MAX_SKU_KEY_LENGTH = 4 * MAX_SKU_LENGTH
 
 
 class Base(DeclarativeBase):
@@ -153,3 +167,64 @@ class AuditRow(Base):
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = _utc_column()
+
+
+class ProductRow(Base):
+    """One product of a tenant's catalog, as last imported. Prices are in tiyin."""
+
+    __tablename__ = "products"
+    __table_args__ = (
+        # sku_key is the SKU as it is compared (letter case and dash variants ignored),
+        # so a tenant cannot have both "abc-1" and "ABC-1".
+        UniqueConstraint("tenant_id", "sku_key", name="uq_product_tenant_sku"),
+        Index("ix_products_tenant_active", "tenant_id", "active"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), nullable=False)
+    sku: Mapped[str] = mapped_column(String(MAX_SKU_LENGTH), nullable=False)
+    sku_key: Mapped[str] = mapped_column(String(MAX_SKU_KEY_LENGTH), nullable=False)
+    name: Mapped[str] = mapped_column(String(MAX_NAME_LENGTH), nullable=False)
+    aliases: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    category: Mapped[str] = mapped_column(String(MAX_CATEGORY_LENGTH), nullable=False, default="")
+    price_tiyin: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(CURRENCY_LENGTH), nullable=False, default="UZS")
+    stock: Mapped[int | None] = mapped_column(Integer, nullable=True)  # None: unknown
+    unit: Mapped[str] = mapped_column(String(MAX_UNIT_LENGTH), nullable=False, default="")
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    updated_at: Mapped[datetime] = _utc_column()
+
+
+class CatalogRow(Base):
+    """A tenant's catalog version. Every import that changes a product bumps it, so a
+    cached copy of the catalog knows when it is out of date."""
+
+    __tablename__ = "catalogs"
+
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = _utc_column()
+
+
+class OrderPreviewRow(Base):
+    """An order summary the customer was shown to confirm (``create_order`` with
+    confirmed=false), identified by its fingerprint, and the order it became."""
+
+    __tablename__ = "order_previews"
+    __table_args__ = (
+        _conversation_fk(),
+        Index("ix_order_previews_lookup", "tenant_id", "conversation_id", "fingerprint"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), nullable=False)
+    conversation_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    # sha256 hex of the checked order: lines with catalog prices, name, phone, address, note.
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    total: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = _utc_column()
+    # The customer's latest message when the summary was made. The order is created only
+    # after a newer customer message (their answer), never in the same turn.
+    preview_after_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

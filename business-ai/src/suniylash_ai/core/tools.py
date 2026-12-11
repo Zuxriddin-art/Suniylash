@@ -1,7 +1,8 @@
 """Tool framework: definitions the model sees, input checks and safe execution.
 
-The business tools (search_catalog, create_order, ...) arrive in B6. One tool is built
-in: :data:`HANDOFF_TOOL` (``handoff_to_human``), which the assistant always enables.
+The shop tools (``search_catalog``, ``create_order``) are in
+:mod:`suniylash_ai.core.shop_tools`. One tool is built in: :data:`HANDOFF_TOOL`
+(``handoff_to_human``), which the assistant always enables.
 
 Safety rules, enforced by :meth:`ToolRegistry.execute`:
 
@@ -21,26 +22,39 @@ Safety rules, enforced by :meth:`ToolRegistry.execute`:
 
 ``execute`` returns audit details instead of writing them, so the caller stores them
 with ``Repository.log_audit`` together with the tenant and conversation ids. Strings in
-the audited input are cut to ``AUDIT_MAX_STRING`` characters.
+the audited input are cut to ``AUDIT_MAX_STRING`` characters. A tool may set
+``redact_audit`` to remove private data (a customer's phone number) from the input
+before it is audited; it runs on every audit path of a registered tool, also when the
+tenant has not enabled it or the input is invalid. After it, every audited string and
+number of every call (unknown tool names included) goes through
+:func:`mask_phone_numbers`, so a full phone number never reaches the audit log.
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import json
+import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+import unicodedata
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from suniylash_ai.catalog import DEFAULT_LIMIT, Product
+from suniylash_ai.catalog.matching import INDEX_CACHE, CatalogIndex
 from suniylash_ai.core.message import ConversationStatus
 from suniylash_ai.core.validation import require_id
+from suniylash_ai.storage.repo import product_from_row
 
 if TYPE_CHECKING:
-    from suniylash_ai.storage.repo import Order, Repository
+    from suniylash_ai.storage.repo import Order, OrderPreview, Repository
+
+logger = logging.getLogger(__name__)
 
 # Our naming convention (not an API limit): lowercase snake_case, so a name the model
 # writes in another letter case matches at most one tool.
@@ -54,7 +68,16 @@ SCHEMA_KEYWORDS = frozenset(
 AUDIT_ACTOR = "assistant"
 AUDIT_MAX_STRING = 500
 _MAX_SHOWN_NAME = 64
+# Tool input fields that hold product codes: only phone-shaped numbers are masked there,
+# so a barcode or 1C code stays readable in the audit log.
+_CODE_FIELDS = frozenset({"items[].sku"})
+_UZ_COUNTRY_CODE = "998"
 _MAX_PROBLEMS = 10
+# A phone-like run: an optional "+", then 9 or more digits of any script, which may be
+# separated by spaces, brackets, dots, dashes of any kind, slashes, underscores, or a
+# comma between two digits ("99,000,12,34"; in "kvartira 34, 1 250 000" the comma and
+# space end the first number).
+_PHONE_LIKE_RE = re.compile(r"\+?\d(?:(?:[\s().\-/_\u2010-\u2015\u2212]|,(?=\d))*\d){8,}")
 
 _JSON_TYPES: Mapping[str, Callable[[Any], bool]] = {
     "string": lambda v: isinstance(v, str),
@@ -65,6 +88,25 @@ _JSON_TYPES: Mapping[str, Callable[[Any], bool]] = {
     "object": lambda v: isinstance(v, dict),
     "null": lambda v: v is None,
 }
+
+
+def _index_from_rows(rows: Sequence[Sequence[Any]], tenant_id: int) -> CatalogIndex:
+    """Worker-thread job: the products of plain database rows, checked, then indexed. A
+    row that is no longer a valid product (saved before a rule was added) is left out,
+    so one bad row cannot stop search; the log gets their number, never their content."""
+    products: list[Product] = []
+    for row in rows:
+        try:
+            products.append(product_from_row(row))
+        except (TypeError, ValueError):
+            continue
+    if skipped := len(rows) - len(products):
+        logger.warning(
+            "tenant %s: %d stored products are not valid any more and are left out of search",
+            tenant_id,
+            skipped,
+        )
+    return CatalogIndex(products)
 
 
 class TenantScope:
@@ -122,6 +164,101 @@ class TenantScope:
         """This tenant's latest orders, oldest first."""
         return self._repo.list_orders(self._tenant_id, limit)
 
+    def _index_key(self) -> tuple[object, ...]:
+        # The repository's own token keeps two databases with the same tenant ids apart;
+        # the catalog version changes with every import that changes a product.
+        version = self._repo.catalog_version(self._tenant_id)
+        return ("tenant", self._repo.cache_token, self._tenant_id, version)
+
+    def search_products(self, query: str, limit: int = DEFAULT_LIMIT) -> list[Product]:
+        """This tenant's active products that ``query`` is about, best match first, and
+        an empty list when none is relevant (see :func:`suniylash_ai.catalog.search`).
+
+        The prepared catalog is cached per catalog version. Everything runs on the
+        calling thread; async code uses :meth:`search_products_async`.
+        """
+        key = self._index_key()
+        index = INDEX_CACHE.get(key)
+        if index is None:
+            rows = self._repo.product_rows(self._tenant_id)
+            index = INDEX_CACHE.put(key, _index_from_rows(rows, self._tenant_id))
+        return index.search(query, limit)
+
+    async def search_products_async(self, query: str, limit: int = DEFAULT_LIMIT) -> list[Product]:
+        """:meth:`search_products` for the event loop: the database is read here, on the
+        loop's thread, and the CPU work (making and checking the products and preparing
+        the catalog after an import, and the search) runs in a worker thread, so other
+        conversations are not held up."""
+        key = self._index_key()
+        index = INDEX_CACHE.get(key)
+        if index is None:
+            rows = self._repo.product_rows(self._tenant_id)
+            built = await asyncio.to_thread(_index_from_rows, rows, self._tenant_id)
+            index = INDEX_CACHE.put(key, built)
+        return await asyncio.to_thread(index.search, query, limit)
+
+    def get_products(self, skus: Iterable[str]) -> dict[str, Product]:
+        """This tenant's products with these SKUs (any letter case), active or not,
+        keyed by each SKU as passed. Unknown SKUs are left out."""
+        return self._repo.get_products(self._tenant_id, skus)
+
+    # Order confirmation, all for this conversation (see core.shop_tools.create_order).
+
+    def latest_customer_message_id(self) -> int | None:
+        return self._repo.latest_customer_message_id(self._tenant_id, self._conversation_id)
+
+    def save_order_preview(
+        self, fingerprint: str, total: int, *, after_message_id: int | None, now: datetime
+    ) -> OrderPreview:
+        return self._repo.save_order_preview(
+            self._tenant_id,
+            self._conversation_id,
+            fingerprint,
+            total,
+            after_message_id=after_message_id,
+            created_at=now,
+        )
+
+    def find_order_preview(self, fingerprint: str, *, since: datetime) -> OrderPreview | None:
+        return self._repo.find_order_preview(
+            self._tenant_id, self._conversation_id, fingerprint, since=since
+        )
+
+    def find_confirmed_order(self, fingerprint: str, *, since: datetime) -> int | None:
+        return self._repo.find_confirmed_order(
+            self._tenant_id, self._conversation_id, fingerprint, since=since
+        )
+
+    def confirmed_order_ids(self, *, since: datetime) -> list[int]:
+        return self._repo.confirmed_order_ids(self._tenant_id, self._conversation_id, since=since)
+
+    def confirm_order_preview(
+        self,
+        preview_id: int,
+        items: list[Mapping[str, Any]],
+        total_amount: int,
+        *,
+        currency: str = "UZS",
+        customer_name: str | None = None,
+        customer_phone: str | None = None,
+        note: str | None = None,
+        now: datetime,
+        repeat_since: datetime | None = None,
+    ) -> tuple[int, bool]:
+        return self._repo.confirm_order_preview(
+            self._tenant_id,
+            self._conversation_id,
+            preview_id,
+            items,
+            total_amount,
+            currency=currency,
+            customer_name=customer_name,
+            customer_phone=customer_phone,
+            note=note,
+            confirmed_at=now,
+            repeat_since=repeat_since,
+        )
+
 
 @dataclass(frozen=True)
 class ToolContext:
@@ -171,6 +308,7 @@ class ToolResult:
 ToolHandler = Callable[
     [dict[str, Any], ToolContext], ToolResult | str | Awaitable[ToolResult | str]
 ]
+AuditRedactor = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -179,12 +317,17 @@ class Tool:
 
     ``handler(input, ctx)`` gets a copy of the checked input and returns a
     :class:`ToolResult` or a string; it may be a plain or an ``async`` function.
+
+    ``redact_audit(input)``, if set, gets a copy of the input exactly as the model sent
+    it (it may not match the schema) and returns what the audit log keeps, for example
+    with a phone number masked. If it raises, no input is audited at all.
     """
 
     name: str
     description: str
     input_schema: Mapping[str, Any]
     handler: ToolHandler
+    redact_audit: AuditRedactor | None = None
 
 
 # --- schema checks at registration ------------------------------------------------------
@@ -250,6 +393,8 @@ def _validate_tool(tool: Tool) -> dict[str, Any]:
         raise ValueError(f"tool {tool.name}: description must be a non-empty string")
     if not callable(tool.handler):
         raise TypeError(f"tool {tool.name}: handler must be callable")
+    if tool.redact_audit is not None and not callable(tool.redact_audit):
+        raise TypeError(f"tool {tool.name}: redact_audit must be callable or None")
     _validate_schema(tool.input_schema, f"{tool.name}.input_schema", top=True)
     try:
         return json.loads(json.dumps(tool.input_schema, sort_keys=True, allow_nan=False))
@@ -311,6 +456,56 @@ def _input_problems(value: Any, schema: Mapping[str, Any]) -> list[str]:
     return problems
 
 
+def mask_phone_numbers(text: str, *, code: bool = False) -> str:
+    """``text`` with every phone-like run of 9 or more digits replaced by ``***`` and its
+    last two digits: "Tel: +998 99 000 12 34" -> "Tel: ***34". Digits of any script count
+    (full-width, Arabic-Indic); shorter numbers such as prices or sizes are kept.
+
+    With ``code`` (``text`` is a product code, such as an order item's SKU), only
+    phone-shaped runs are masked: one that starts with "+", has exactly 9 digits, or is
+    998 and 9 digits. Barcodes (EAN-13: 13 digits) and 1C codes (often 11) stay readable.
+    """
+
+    def mask(match: re.Match[str]) -> str:
+        run = match.group()
+        digits = "".join(str(unicodedata.decimal(char)) for char in run if char.isdecimal())
+        if code and not _phone_shaped(run, digits):
+            return run
+        return "***" + digits[-2:]
+
+    return _PHONE_LIKE_RE.sub(mask, text)
+
+
+def _phone_shaped(run: str, digits: str) -> bool:
+    return (
+        run.startswith("+")
+        or len(digits) == 9
+        or (len(digits) == 12 and digits.startswith(_UZ_COUNTRY_CODE))
+    )
+
+
+def _mask_phones(value: Any, field: str = "") -> Any:
+    """A copy of ``value`` with phone-like numbers masked in every string and number.
+    ``field`` is where ``value`` sits in a tool input, such as "items[].sku": in a
+    product code field only phone-shaped numbers are masked (see
+    :func:`mask_phone_numbers`)."""
+    code = field in _CODE_FIELDS
+    if isinstance(value, str):
+        return mask_phone_numbers(value, code=code)
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        masked = mask_phone_numbers(str(value), code=code)
+        return value if masked == str(value) else masked
+    if isinstance(value, dict):
+        prefix = f"{field}." if field else ""
+        return {
+            _mask_phones(key): _mask_phones(item, f"{prefix}{key}" if isinstance(key, str) else "")
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_phones(item, f"{field}[]") for item in value]
+    return value
+
+
 def _cap_strings(value: Any) -> Any:
     """A copy of ``value`` with every string (keys too) cut to ``AUDIT_MAX_STRING``."""
     if isinstance(value, str):
@@ -328,7 +523,7 @@ def _cap_strings(value: Any) -> Any:
 
 
 def _shown_name(name: Any) -> str:
-    text = name if isinstance(name, str) else repr(name)
+    text = mask_phone_numbers(name if isinstance(name, str) else repr(name))
     return text if len(text) <= _MAX_SHOWN_NAME else text[:_MAX_SHOWN_NAME] + "..."
 
 
@@ -382,8 +577,8 @@ class ToolRegistry:
         names = sorted(_enabled_set(enabled) & self._tools.keys())
         return tuple(json.loads(self._definitions[name]) for name in names)
 
-    def _resolve(self, name: Any, enabled: frozenset[str]) -> str | None:
-        available = enabled & self._tools.keys()
+    def _resolve(self, name: Any, names: Iterable[str]) -> str | None:
+        available = frozenset(names)
         if not isinstance(name, str):
             return None
         if name in available:
@@ -391,6 +586,24 @@ class ToolRegistry:
         # Models sometimes change the letter case of a tool name; accept a unique match.
         matches = [tool for tool in available if tool.lower() == name.lower()]
         return matches[0] if len(matches) == 1 else None
+
+    def _audit_input(self, name: Any, tool_input: Any) -> tuple[Any, str | None]:
+        """The input as the audit log keeps it, and the error class name if redaction
+        failed. The registered tool's ``redact_audit`` runs even if it is not enabled."""
+        if not isinstance(tool_input, dict):
+            return None, None
+        resolved = self._resolve(name, self._tools)
+        redact = self._tools[resolved].redact_audit if resolved is not None else None
+        redacted: Any = tool_input
+        if redact is not None:
+            try:
+                redacted = redact(copy.deepcopy(tool_input))
+            except Exception as exc:  # never fall back to the unredacted input
+                return None, type(exc).__name__
+            if not isinstance(redacted, dict):
+                return None, "TypeError"
+        # Masked before strings are cut, so a cut never leaves most of a number behind.
+        return _cap_strings(_mask_phones(redacted)), None
 
     async def execute(
         self, name: str, input: Any, ctx: ToolContext, enabled: Iterable[str]
@@ -405,12 +618,15 @@ class ToolRegistry:
         if not isinstance(ctx, ToolContext):
             raise TypeError("ctx must be a ToolContext")
         started = time.perf_counter()
-        resolved = self._resolve(name, _enabled_set(enabled))
+        resolved = self._resolve(name, _enabled_set(enabled) & self._tools.keys())
+        audit_input, redaction_error = self._audit_input(name, input)
         audit: dict[str, Any] = {
             "tool": resolved,
             "requested_name": _shown_name(name),
-            "input": _cap_strings(input) if isinstance(input, dict) else None,
+            "input": audit_input,
         }
+        if redaction_error is not None:
+            audit["redaction_error"] = redaction_error
 
         def finish(result: ToolResult, status: str, **extra: Any) -> tuple[ToolResult, dict]:
             audit.update(status=status, is_error=result.is_error, **extra)
@@ -420,7 +636,7 @@ class ToolRegistry:
         if resolved is None:
             text = f"Tool {_shown_name(name)} is not available."
             return finish(ToolResult(text, is_error=True), "not_available")
-        problems = _input_problems(input, self._schemas[resolved])
+        problems = [mask_phone_numbers(p) for p in _input_problems(input, self._schemas[resolved])]
         if problems:
             shown = problems[:_MAX_PROBLEMS]
             if len(problems) > _MAX_PROBLEMS:
@@ -453,7 +669,7 @@ def _handoff(tool_input: dict[str, Any], ctx: ToolContext) -> str:
         "handoff",
         {
             "reason": tool_input["reason"],
-            "note": _cap_strings(tool_input.get("note")),
+            "note": _cap_strings(_mask_phones(tool_input.get("note"))),
             "by": "tool",
         },
     )
@@ -492,6 +708,7 @@ HANDOFF_TOOL = Tool(
 __all__ = [
     "AUDIT_ACTOR",
     "AUDIT_MAX_STRING",
+    "AuditRedactor",
     "HANDOFF_REASONS",
     "HANDOFF_TOOL",
     "HANDOFF_TOOL_NAME",
@@ -503,4 +720,5 @@ __all__ = [
     "ToolHandler",
     "ToolRegistry",
     "ToolResult",
+    "mask_phone_numbers",
 ]

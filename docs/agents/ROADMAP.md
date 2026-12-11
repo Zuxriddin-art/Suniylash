@@ -19,18 +19,18 @@ Status: `todo` · `in-progress` · `in-review` · `done` · `blocked (reason)`
 | B1 | Scaffold `business-ai/`: pyproject, config from env, `.env.example`, pytest, GitHub Actions CI running tests | qa-security | — | done (#2) |
 | B2 | Core `Message`/`Conversation` types and SQLAlchemy storage (tenants, conversations, messages, orders, audit log) with tests | ai-engineer | B1 | done (#3) |
 | B3 | Language detection: uz-Latin, uz-Cyrillic, ru, en, mixed; tests with 40+ sample phrases | ai-engineer | B1 | done (#4) |
-| B4 | Claude agent loop with tool use, tenant system prompt, prompt caching, fake LLM client for tests. Reply language from `detect_language` (store each turn's `reply_language`, pass it back as `previous_reply`; when confidence is low, let Claude pick the language from the message) | ai-engineer | B2, B3 | in-review (#5) |
-| B5 | Telegram channel (aiogram 3): webhook + polling modes, maps updates to `Message` | integrations-engineer | B2 | in-review (#6) |
-| B6 | Tools: `search_catalog` (from a tenant CSV/Google Sheet) and `create_order` on `TenantScope` (`handoff_to_human` is built into B4). `create_order` takes only sku + quantity from the model; prices come from the catalog, never from model input | ai-engineer | B4 | todo |
-| B7 | `DEMO_MODE=1`: one demo store tenant with sample catalog; run the bot end to end with fakes. Wire `Assistant` (B4) as the Telegram `ReplyHandler` (B5) in `python -m suniylash_ai.channels.telegram`; call `configure_logging()`; treat Telegram `first_name`/`username` as untrusted (never put them in system prompts); `/start` greeting | product-lead | B5, B6 | todo |
-| B8 | Evals: 30 scripted conversations in 4 languages with pass/fail checks; report in CI. Include: the assistant calls `handoff_to_human` whenever it promises a manager; never quotes a price without `search_catalog`. Needs a live key: run on demand, not on every CI run | qa-security | B6 | todo |
-| B23 | Database migrations with Alembic (initial schema from B2), `init_db` for tests only | qa-security | B2 | todo |
+| B4 | Claude agent loop with tool use, tenant system prompt, prompt caching, fake LLM client for tests. Reply language from `detect_language` (store each turn's `reply_language`, pass it back as `previous_reply`; when confidence is low, let Claude pick the language from the message) | ai-engineer | B2, B3 | done (#5) |
+| B5 | Telegram channel (aiogram 3): webhook + polling modes, maps updates to `Message` | integrations-engineer | B2 | done (#6) |
+| B6 | Tools: `search_catalog` (from a tenant CSV/Google Sheet) and `create_order` on `TenantScope` (`handoff_to_human` is built into B4). `create_order` takes only sku + quantity from the model; prices come from the catalog, never from model input | ai-engineer | B4 | in-review (#7) |
+| B7 | `DEMO_MODE=1`: one demo store tenant with sample catalog; run the bot end to end with fakes. Wire `Assistant` (B4) as the Telegram `ReplyHandler` (B5) in `python -m suniylash_ai.channels.telegram`; call `configure_logging()`; treat Telegram `first_name`/`username` as untrusted (never put them in system prompts); `/start` greeting. Use one `Repository` per process, or the catalog search cache never hits | product-lead | B5, B6 | todo |
+| B8 | Evals: 30 scripted conversations in 4 languages with pass/fail checks; report in CI. Include: the assistant calls `handoff_to_human` whenever it promises a manager; never quotes a price without `search_catalog`; on "change/cancel my order" it calls `handoff_to_human` and creates no second order. Needs a live key: run on demand, not on every CI run | qa-security | B6 | todo |
+| B23 | Database migrations with Alembic (initial schema from B2, plus B6's `products`, `catalogs` and `order_previews` tables), `init_db` for tests only; a cleanup of order previews older than 7 days | qa-security | B2 | todo |
 
 ## Phase 2 — Integrations that sell
 
 | ID | Task | Owner | Depends | Status |
 |---|---|---|---|---|
-| B9 | Google Sheets integration: read catalog, append orders (service account), fake for tests | integrations-engineer | B6 | todo |
+| B9 | Google Sheets integration: read catalog, append orders (service account), fake for tests. On export, write customer text as plain strings so a value starting with `=`, `+`, `-` or `@` is never run as a formula | integrations-engineer | B6 | todo |
 | B10 | amoCRM: create lead + contact from an order; OAuth token refresh; fake | integrations-engineer | B6 | todo |
 | B11 | Bitrix24: create deal from an order via webhook; fake | integrations-engineer | B6 | todo |
 | B12 | Payme and Click payment links for orders (sandbox), payment status callback | integrations-engineer | B6 | todo |

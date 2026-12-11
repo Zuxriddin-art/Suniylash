@@ -1,0 +1,40 @@
+{"query": "assalomu alaykum, qizil koylakni S razmeri bormi? narxi qancha", "expected": ["DRESS-RED-S"], "group": "uz_latn"}
+{"query": "Qishki qolqop bormi? 🧤 qanchadan", "expected": ["GLOVES-WIN"], "group": "uz_latn"}
+{"query": "oq krasovka 42 razmer bormi", "expected": ["SNEAKER-WHT-42"], "group": "uz_latn"}
+{"query": "KULRANG HUDI BORMI?? M RAZMERI KERAK", "expected": ["HOODIE-GRY-M"], "group": "uz_latn"}
+{"query": "Salom, o‘g‘limga futbolka kerak edi 110 razmer bormi", "expected": ["KIDS-TSHIRT-110"], "group": "uz_latn"}
+{"query": "aka etik bormi? jigarang 41 o'lcham kerak", "expected": ["BOOTS-BRN-41"], "group": "uz_latn"}
+{"query": "Paypoqlar necha pul?", "expected": ["SOCKS-PACK5"], "group": "uz_latn"}
+{"query": "sport kastyum M razmeri qoldimi", "expected": ["TRACKSUIT-M"], "group": "uz_latn"}
+{"query": "koʻylaklar bormi? narxlari qancha", "expected": ["DRESS-RED-S", "SHIRT-WHT-40"], "group": "uz_latn"}
+{"query": "32 lik jinsi shim kerak edi, bormi", "expected": ["JEANS-BLU-32"], "group": "uz_latn"}
+{"query": "Ассалому алайкум, қора кроссовкангизни 40 размери қолдими?", "expected": ["SNEAKER-BLK-40"], "group": "uz_cyrl"}
+{"query": "Кишки куртка борми? Нечпул", "expected": ["JACKET-WIN-L"], "group": "uz_cyrl"}
+{"query": "Эркаклар кўйлаги оқ рангда борми, 40 ўлчами керак", "expected": ["SHIRT-WHT-40"], "group": "uz_cyrl"}
+{"query": "Уйда киядиган шиппак борми? 38 ўлчами", "expected": ["SLIPPERS-38"], "group": "uz_cyrl"}
+{"query": "ўғлимга мактаб учун сумка керак эди, борми? 🙏", "expected": ["BAG-SCHOOL"], "group": "uz_cyrl"}
+{"query": "ЧАРМ КАМАР БОРМИ??? НАРХИ КАНЧА", "expected": ["BELT-LTH"], "group": "uz_cyrl"}
+{"query": "Туғилган кунга совға карта олса бўладими? 100 минг сўмлик", "expected": ["GIFT-CARD-100"], "group": "uz_cyrl"}
+{"query": "Аёлимга пижама олмоқчи эдим, L ўлчами борми?", "expected": ["PAJAMA-L"], "group": "uz_cyrl"}
+{"query": "Здраствуйте! Джинсы синие 32 размер есть в наличии?", "expected": ["JEANS-BLU-32"], "group": "ru"}
+{"query": "красное платье S почём? 😍", "expected": ["DRESS-RED-S"], "group": "ru"}
+{"query": "Серая толстовка с капюшоном есть? Размер М", "expected": ["HOODIE-GRY-M"], "group": "ru"}
+{"query": "тапки домашние 38 размер есть?", "expected": ["SLIPPERS-38"], "group": "ru"}
+{"query": "Носки продаёте поштучно или только упаковкой?", "expected": ["SOCKS-PACK5"], "group": "ru"}
+{"query": "зонтик есть? ☔️", "expected": ["UMBRELLA"], "group": "ru"}
+{"query": "Футболка черная L размер осталась?", "expected": ["TSHIRT-BLK-L"], "group": "ru"}
+{"query": "рубашку белую на 40 размер можно заказать?", "expected": ["SHIRT-WHT-40"], "group": "ru"}
+{"query": "zimnyaya kurtka L razmer skolko stoit", "expected": ["JACKET-WIN-L"], "group": "ru_translit"}
+{"query": "remen kojaniy muzhskoy est?", "expected": ["BELT-LTH"], "group": "ru_translit"}
+{"query": "Dobriy den, belie krossovki 42 razmera ostalis?", "expected": ["SNEAKER-WHT-42"], "group": "ru_translit"}
+{"query": "ryukzak shkolniy est? dlya devochki", "expected": ["BAG-SCHOOL"], "group": "ru_translit"}
+{"query": "hi, do u have white tshirt size M? how much", "expected": ["TSHIRT-WHT-M"], "group": "en"}
+{"query": "BLACK CAP PRICE PLS", "expected": ["CAP-BLK"], "group": "en"}
+{"query": "Can I buy a gift card for my sister's birthday? 🎁", "expected": ["GIFT-CARD-100"], "group": "en"}
+{"query": "looking for a warm scraf, wool if possible", "expected": ["SCARF-WOOL"], "group": "en"}
+{"query": "Assalomu alaykum, telefon sotasizlarmi? 128 gb kerak edi", "expected": [], "group": "none"}
+{"query": "noutbuk est? nedorogoy, dlya ucheby", "expected": [], "group": "none"}
+{"query": "Нон борми? Иссиқ нон керак эди", "expected": [], "group": "none"}
+{"query": "do you sell sofas? need one for the living room", "expected": [], "group": "none"}
+{"query": "Salom, holodilnik bormi? narxi qancha", "expected": [], "group": "none"}
+{"query": "А детские коляски у вас есть?", "expected": [], "group": "none"}

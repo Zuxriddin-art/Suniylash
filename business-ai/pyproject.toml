@@ -24,6 +24,9 @@ dev = ["httpx2==2.18.1", "pytest==9.2.0", "ruff==0.17.6"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"suniylash_ai.demo" = ["*.csv"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
